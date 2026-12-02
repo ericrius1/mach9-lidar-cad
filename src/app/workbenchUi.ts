@@ -6,7 +6,7 @@ import {
   type SnapMode,
   CAD_LAYER_COLORS,
 } from '../engine/cadTools';
-import { type ColorMode } from '../engine/renderer';
+import { type ColorMode, type GraphicsBackend } from '../engine/rendererTypes';
 import {
   LidarCadWorkbench,
   type ShowcaseScenarioId,
@@ -17,7 +17,9 @@ export interface MountWorkbenchOptions {
   container: HTMLElement;
   fullscreen?: boolean;
   initialPoints?: number;
+  preferredBackend?: GraphicsBackend;
   expandHref?: string;
+  onOpenBehindTheScenes?: () => void;
 }
 
 const TOOLS: Array<{ id: CadTool; label: string; short: string; title: string }> = [
@@ -59,7 +61,14 @@ const CLASS_LIST: Array<{ code: number; label: string; color: string }> = [
 ];
 
 export function mountLidarWorkbench(opts: MountWorkbenchOptions): LidarCadWorkbench {
-  const { container, fullscreen = false, initialPoints = 2_500_000, expandHref } = opts;
+  const {
+    container,
+    fullscreen = false,
+    initialPoints = 2_500_000,
+    preferredBackend,
+    expandHref,
+    onOpenBehindTheScenes,
+  } = opts;
 
   container.innerHTML = `
     <div class="wb-shell ${fullscreen ? 'wb-fullscreen' : ''}">
@@ -67,15 +76,20 @@ export function mountLidarWorkbench(opts: MountWorkbenchOptions): LidarCadWorkbe
         <div class="wb-topbar-left">
           ${fullscreen ? `<a class="wb-back-link" href="./index.html">← Application Profile</a>` : ''}
           <div class="wb-brand">
-            <span class="wb-dot"></span>
+            <span class="wb-dot" data-el="backend-dot"></span>
             <strong>SURVEYOR ENGINE</strong>
-            <span class="wb-sub">SoMa LiDAR-to-CAD · WebGL2</span>
+          </div>
+          <!-- Live WebGL2 <-> Pure WebGPU Toggle -->
+          <div class="wb-backend-toggle" role="group" aria-label="Graphics API Backend">
+            <button type="button" class="wb-backend-btn is-active" data-backend="webgl2" title="Universal WebGL2 (GLSL ES 3.00 hardware gl.POINTS + Scissor RGBA32UI Pick)">WebGL2</button>
+            <button type="button" class="wb-backend-btn" data-backend="webgpu" data-el="webgpu-btn" title="Pure WebGPU (WGSL Schütz Compute Software Rasterizer · up to 50M pts)">Pure WebGPU ⚡</button>
           </div>
           <div class="wb-scenario-strip" role="group" aria-label="Mach9 Requirement Walkthrough Demos">
             ${SCENARIOS.map((s) => `<button type="button" class="wb-chip" data-scenario="${s.id}" title="${s.badge}">${s.label}</button>`).join('')}
           </div>
         </div>
         <div class="wb-topbar-right">
+          <button type="button" class="wb-btn wb-btn-bts" data-action="behind-the-scenes" title="Architecture diagrams, WebGL2 vs WebGPU trade-offs, Frustum Culling & Graphics Papers">Behind the Scenes</button>
           <button type="button" class="wb-btn wb-btn-accent" data-action="export-dxf" title="Download real AutoCAD .DXF in NAD83 UTM coordinates">Export .DXF</button>
           <button type="button" class="wb-btn" data-action="export-geojson" title="Download GeoJSON FeatureCollection">.GeoJSON</button>
           <label class="wb-btn wb-upload-btn" title="Drop or pick a real .las, .ply, or .xyz point cloud">
@@ -110,7 +124,7 @@ export function mountLidarWorkbench(opts: MountWorkbenchOptions): LidarCadWorkbe
           </div>
         </aside>
 
-        <!-- Center 3D WebGL2 Viewport + 2D HUD + Optional 2D Cross-Section Strip -->
+        <!-- Center 3D Viewport + 2D HUD + Optional 2D Cross-Section Strip -->
         <div class="wb-viewport-col">
           <div class="wb-viewport">
             <canvas class="wb-gl-canvas" data-el="gl"></canvas>
@@ -119,11 +133,11 @@ export function mountLidarWorkbench(opts: MountWorkbenchOptions): LidarCadWorkbe
             <!-- Floating Telemetry HUD -->
             <div class="wb-hud-top-left" data-el="telemetry"></div>
 
-            <!-- Floating Precision Alert Banner (when Float32 Jitter simulation is active) -->
+            <!-- Floating Precision Alert Banner -->
             <div class="wb-jitter-banner" data-el="jitter-banner" hidden>
               <div>
                 <strong>NAIVE FLOAT32 UTM PRECISION LOSS ACTIVE</strong>
-                <span>Adding Northing 4,181,624 m in Float32 quantizes vertices into ~0.25 m blocks.</span>
+                <span>Adding Northing 4,181,624 m in Float32 quantizes vertices into 0.25 m blocks.</span>
               </div>
               <button type="button" class="wb-btn wb-btn-primary" data-action="restore-rtc">Switch Back to RTC Precision</button>
             </div>
@@ -145,18 +159,30 @@ export function mountLidarWorkbench(opts: MountWorkbenchOptions): LidarCadWorkbe
         <aside class="wb-inspector" aria-label="Engineering Inspector">
           <div class="wb-panel">
             <div class="wb-panel-head">
-              <span>POINT CLOUD &amp; PRECISION</span>
-              <span class="wb-mono-tag" data-el="point-count-tag">2.5M pts</span>
+              <span>POINT CLOUD &amp; SCALE</span>
+              <span class="wb-mono-tag" data-el="point-count-tag">2.34M pts</span>
             </div>
 
             <div class="wb-field">
-              <label>Cloud Density (Octree Rebuild)</label>
+              <label>CPU Octree Cloud (WebGL2 &amp; WebGPU)</label>
               <div class="wb-seg-row">
                 <button type="button" class="wb-seg" data-density="1500000">1.5M</button>
-                <button type="button" class="wb-seg" data-density="2500000">2.5M</button>
+                <button type="button" class="wb-seg is-active" data-density="2500000">2.5M</button>
                 <button type="button" class="wb-seg" data-density="5000000">5M</button>
-                <button type="button" class="wb-seg" data-density="10000000">10M</button>
               </div>
+            </div>
+
+            <div class="wb-field wb-gpu-scale-box">
+              <label>
+                <span>Pure WebGPU Compute Scale ⚡</span>
+                <span class="wb-mono-tag" data-el="gpu-cap-tag">GPU Gen</span>
+              </label>
+              <div class="wb-seg-row">
+                <button type="button" class="wb-seg wb-seg-gpu" data-gpu-scale="10000000">10M</button>
+                <button type="button" class="wb-seg wb-seg-gpu" data-gpu-scale="25000000">25M</button>
+                <button type="button" class="wb-seg wb-seg-gpu" data-gpu-scale="50000000">50M</button>
+              </div>
+              <div class="wb-mono-sm" data-el="webgpu-note" style="margin-top:4px;opacity:.8"></div>
             </div>
 
             <div class="wb-field">
@@ -191,7 +217,7 @@ export function mountLidarWorkbench(opts: MountWorkbenchOptions): LidarCadWorkbe
 
             <div class="wb-field">
               <label>LOD Point Budget <span data-el="pb-val">2.50M</span></label>
-              <input type="range" min="250000" max="10000000" step="250000" value="2500000" data-range="point-budget" />
+              <input type="range" min="250000" max="50000000" step="250000" value="2500000" data-range="point-budget" data-el="pb-slider" />
             </div>
 
             <div class="wb-check-list">
@@ -297,9 +323,40 @@ export function mountLidarWorkbench(opts: MountWorkbenchOptions): LidarCadWorkbe
   const sliceControls = container.querySelector<HTMLElement>('[data-el="slice-controls"]')!;
   const clipControls = container.querySelector<HTMLElement>('[data-el="clip-controls"]')!;
   const commitBtn = container.querySelector<HTMLButtonElement>('[data-el="commit-btn"]')!;
+  const webgpuBtn = container.querySelector<HTMLButtonElement>('[data-el="webgpu-btn"]')!;
+  const webgpuNote = container.querySelector<HTMLElement>('[data-el="webgpu-note"]')!;
+  const gpuCapTag = container.querySelector<HTMLElement>('[data-el="gpu-cap-tag"]')!;
+  const backendDot = container.querySelector<HTMLElement>('[data-el="backend-dot"]')!;
+  const pbSlider = container.querySelector<HTMLInputElement>('[data-el="pb-slider"]')!;
 
   const syncUi = (st: WorkbenchStateSnapshot) => {
-    // Active tool highlight
+    container.querySelectorAll<HTMLButtonElement>('[data-backend]').forEach((b) => {
+      b.classList.toggle('is-active', b.dataset.backend === st.backend);
+      b.classList.toggle('is-webgpu', b.dataset.backend === 'webgpu' && st.backend === 'webgpu');
+    });
+    backendDot.classList.toggle('is-webgpu', st.backend === 'webgpu');
+    webgpuBtn.disabled = st.switchingBackend;
+    webgpuNote.textContent = st.backend === 'webgpu'
+      ? `Active: Compute Rasterizer (max ${(st.maxSupportedPoints / 1_000_000).toFixed(0)}M pts on this GPU)`
+      : st.webgpuStatusNote;
+    gpuCapTag.textContent = st.gpuGeneratedPoints
+      ? `${(st.gpuGeneratedPoints / 1_000_000).toFixed(0)}M LIVE`
+      : 'GPU Gen';
+
+    container.querySelectorAll<HTMLButtonElement>('[data-gpu-scale]').forEach((b) => {
+      const target = Number(b.dataset.gpuScale);
+      b.classList.toggle('is-active', st.gpuGeneratedPoints === target);
+      if (st.backend === 'webgpu') {
+        b.disabled = target > st.maxSupportedPoints;
+      } else {
+        b.disabled = !st.webgpuSupported;
+      }
+    });
+    container.querySelectorAll<HTMLButtonElement>('[data-density]').forEach((b) => {
+      const target = Number(b.dataset.density);
+      b.classList.toggle('is-active', !st.gpuGeneratedPoints && Math.abs(st.telemetry.totalPoints - target) < 350_000);
+    });
+
     container.querySelectorAll<HTMLButtonElement>('[data-tool]').forEach((b) => {
       b.classList.toggle('is-active', b.dataset.tool === st.tool);
     });
@@ -333,7 +390,10 @@ export function mountLidarWorkbench(opts: MountWorkbenchOptions): LidarCadWorkbe
     clipControls.hidden = !st.clipEnabled;
     commitBtn.hidden = st.draftVertexCount < 2;
 
-    pointCountTag.textContent = `${(st.telemetry.totalPoints / 1_000_000).toFixed(2)}M pts`;
+    const totalPts = st.gpuGeneratedPoints ?? st.telemetry.totalPoints;
+    pointCountTag.textContent = `${(totalPts / 1_000_000).toFixed(2)}M pts`;
+    pbSlider.max = String(Math.max(5_000_000, st.maxSupportedPoints));
+    pbSlider.value = String(Math.min(Number(pbSlider.max), st.pointBudget));
     statusEl.textContent = st.statusMessage;
 
     const psVal = container.querySelector('[data-el="ps-val"]');
@@ -358,7 +418,6 @@ export function mountLidarWorkbench(opts: MountWorkbenchOptions): LidarCadWorkbe
       planePanel.hidden = true;
     }
 
-    // Deliverables list
     const items: string[] = [];
     for (const poly of st.doc.polylines) {
       const metric = poly.closed && poly.areaM2 !== undefined
@@ -384,13 +443,16 @@ export function mountLidarWorkbench(opts: MountWorkbenchOptions): LidarCadWorkbe
     {
       onStateChange: syncUi,
       onTelemetry: (tel, hover) => {
+        const badgeClass = tel.backend === 'webgpu' ? 'wb-api-badge is-webgpu' : 'wb-api-badge';
+        const apiLabel = tel.backend === 'webgpu' ? 'WEBGPU COMPUTE' : 'WEBGL2';
         telemetryEl.innerHTML = `
+          <span class="${badgeClass}">${apiLabel}</span>
           <span><strong>${tel.fps}</strong> FPS</span>
           <span>${tel.frameMs.toFixed(1)} ms</span>
           <span>Pick <strong>${tel.lastPickMs.toFixed(2)} ms</strong></span>
-          <span>${(tel.drawnPoints / 1_000_000).toFixed(2)}M / ${(tel.totalPoints / 1_000_000).toFixed(2)}M pts</span>
-          <span>Octree ${tel.visibleNodes} vis / ${tel.culledNodes} culled</span>
-          <span>${tel.vramMb} MB VBO</span>
+          <span><strong>${(tel.drawnPoints / 1_000_000).toFixed(2)}M</strong> / ${(tel.totalPoints / 1_000_000).toFixed(2)}M pts</span>
+          <span>${tel.gpuGenerated ? `${tel.visibleNodes} compute batches` : `Octree ${tel.visibleNodes} vis / ${tel.culledNodes} culled`}</span>
+          <span>${tel.vramMb} MB VRAM</span>
         `;
         if (hover) {
           const utm = localToUtm(hover.position, wb.origin);
@@ -409,16 +471,22 @@ export function mountLidarWorkbench(opts: MountWorkbenchOptions): LidarCadWorkbe
       },
     },
     initialPoints,
+    preferredBackend,
   );
 
-  // Wire controls
   container.addEventListener('click', (e) => {
-    const target = (e.target as HTMLElement).closest<HTMLElement>('[data-tool],[data-view],[data-scenario],[data-density],[data-slice-axis],[data-action]');
+    const target = (e.target as HTMLElement).closest<HTMLElement>('[data-backend],[data-gpu-scale],[data-tool],[data-view],[data-scenario],[data-density],[data-slice-axis],[data-action]');
     if (!target) return;
 
-    if (target.dataset.tool) wb.setTool(target.dataset.tool as CadTool);
-    else if (target.dataset.view) wb.setStandardView(target.dataset.view as any);
-    else if (target.dataset.scenario) {
+    if (target.dataset.backend) {
+      void wb.setBackend(target.dataset.backend as GraphicsBackend);
+    } else if (target.dataset.gpuScale) {
+      void wb.generateWebGpuScale(Number(target.dataset.gpuScale));
+    } else if (target.dataset.tool) {
+      wb.setTool(target.dataset.tool as CadTool);
+    } else if (target.dataset.view) {
+      wb.setStandardView(target.dataset.view as any);
+    } else if (target.dataset.scenario) {
       container.querySelectorAll('.wb-chip').forEach((c) => c.classList.remove('is-active'));
       target.classList.add('is-active');
       wb.runShowcaseScenario(target.dataset.scenario as ShowcaseScenarioId);
@@ -428,6 +496,7 @@ export function mountLidarWorkbench(opts: MountWorkbenchOptions): LidarCadWorkbe
       wb.setSliceAxis(target.dataset.sliceAxis as 'x' | 'y');
     } else if (target.dataset.action) {
       switch (target.dataset.action) {
+        case 'behind-the-scenes': onOpenBehindTheScenes?.(); break;
         case 'toggle-proj': wb.setProjection(wb.camera.projection === 'perspective' ? 'orthographic' : 'perspective'); break;
         case 'export-dxf': wb.exportDXF(); break;
         case 'export-geojson': wb.exportGeoJSON(); break;
@@ -471,7 +540,6 @@ export function mountLidarWorkbench(opts: MountWorkbenchOptions): LidarCadWorkbe
     }
   });
 
-  // Expose handle for debugging / automated verification screenshots
   (window as any).__mach9Workbench = wb;
   return wb;
 }

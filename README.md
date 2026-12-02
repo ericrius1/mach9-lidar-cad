@@ -9,7 +9,12 @@
 
 ## Why I Built This
 
-Mach9's *Digital Surveyor* turns massive real-world LiDAR point clouds into engineering-grade CAD deliverables directly in the browser. Rather than only listing 3D math and shader keywords on a resume, I built a zero-framework **TypeScript + WebGL2 + GLSL ES 3.00** point-cloud renderer and CAD drafting workbench modeled on a **SoMa San Francisco urban corridor** (`NAD83 / UTM Zone 10N`, `EPSG:26910`: `E 552,418.342 m, N 4,181,624.815 m`).
+Mach9's *Digital Surveyor* turns massive real-world LiDAR point clouds into engineering-grade CAD deliverables directly in the browser. Rather than only listing 3D math and shader keywords on a resume, I built a zero-framework **TypeScript** point-cloud renderer and CAD drafting workbench with **two live, hot-swappable graphics backends** modeled on a **SoMa San Francisco urban corridor** (`NAD83 / UTM Zone 10N`, `EPSG:26910`: `E 552,418.342 m, N 4,181,624.815 m`):
+
+1. **WebGL2 (`GLSL ES 3.00`)** — Universal browser compatibility with hardware `gl.POINTS`, `O(N)` progressive spatial octree LOD, MRT Eye-Dome Lighting, and `17×17` scissor-clipped `RGBA32UI` GPU picking (`0 B` extra VRAM).
+2. **Pure WebGPU (`WGSL Compute`)** — Implements **Schütz et al. (2021/2022) Compute-Shader Software Point Rasterization** (`atomicMin` linear depth visibility buffer + frontmost-only color & 32-bit pick-ID pass), bypassing hardware `2×2` fragment-quad overshading, plus a **WGSL GPU procedural generator** scaling interactively to **10M / 25M / 50M points** directly in VRAM (`<40 ms` generation) with zero-pass `1.1 KB` async picking readback.
+
+Click **Behind the Scenes** inside the app to inspect architecture diagrams, WebGL2 vs. WebGPU engineering trade-offs, Gribb–Hartmann Frustum Culling, Eye-Dome Lighting, RTC/DF64 precision, RANSAC/PCA math, and direct links to foundational computer graphics papers.
 
 Drop any real **`.las` (1.2–1.4)**, **`.ply`**, or **`.xyz`** file straight onto the viewport, or explore the built-in 1.5M–10M point SoMa corridor scan with real civil engineering features (crowned asphalt roadway, 15 cm vertical curbs & gutter flowlines, ADA ramps, SoMa facades, overhead catenary wires, poles, traffic signals, street trees, and parked vehicles).
 

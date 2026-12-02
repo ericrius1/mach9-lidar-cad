@@ -38,9 +38,13 @@ import {
 import {
   type ColorMode,
   type FrameTelemetry,
-  PointCloudRenderer,
+  type GraphicsBackend,
+  type IPointCloudRenderer,
+  type PickHit,
   type RenderConfig,
-} from './renderer';
+} from './rendererTypes';
+import { PointCloudRenderer } from './renderer';
+import { WebGpuPointCloudRenderer, isWebGpuSupported } from './webgpuRenderer';
 
 export type ShowcaseScenarioId =
   | 'overview'
@@ -52,6 +56,12 @@ export type ShowcaseScenarioId =
   | 'octree-lod';
 
 export interface WorkbenchStateSnapshot {
+  backend: GraphicsBackend;
+  webgpuSupported: boolean;
+  webgpuStatusNote: string;
+  switchingBackend: boolean;
+  gpuGeneratedPoints: number | null;
+  maxSupportedPoints: number;
   tool: CadTool;
   snapMode: SnapMode;
   activeLayer: CadLayerName;
@@ -85,7 +95,8 @@ export interface WorkbenchCallbacks {
 }
 
 export class LidarCadWorkbench {
-  readonly renderer: PointCloudRenderer;
+  renderer: IPointCloudRenderer;
+  glCanvas: HTMLCanvasElement;
   readonly camera: CadCamera;
   readonly overlay2d: HTMLCanvasElement;
   readonly profileCanvas: HTMLCanvasElement | null;
@@ -94,6 +105,12 @@ export class LidarCadWorkbench {
   origin: SurveyOrigin = { ...SOMA_SURVEY_ORIGIN };
   doc: CadDocument;
 
+  backend: GraphicsBackend = 'webgl2';
+  webgpuSupported = false;
+  webgpuStatusNote = 'Checking WebGPU adapter…';
+  switchingBackend = false;
+  gpuGeneratedPoints: number | null = null;
+
   tool: CadTool = 'inspect';
   snapMode: SnapMode = 'curb-edge';
   activeLayer: CadLayerName = 'CURB_FLOWLINE';
@@ -101,11 +118,8 @@ export class LidarCadWorkbench {
 
   private draftPoints: Vec3[] = [];
   private hoverSnap: SnapResult | null = null;
-  private statusMessage = 'Ready · Hover for sub-ms 32-bit GPU picking · Left-drag orbits picked pivot';
-  private telemetry: FrameTelemetry = {
-    fps: 60, frameMs: 4, lastPickMs: 0.2, drawnPoints: 0, totalPoints: 0,
-    visibleNodes: 0, culledNodes: 0, vramMb: 0, hasEdl: true,
-  };
+  private statusMessage = 'Ready · Hover for 32-bit GPU picking · Toggle Pure WebGPU Compute for up to 50M points';
+  private telemetry: FrameTelemetry;
 
   private dragging: 'none' | 'orbit' | 'pan' = 'none';
   private lastX = 0;
@@ -118,14 +132,17 @@ export class LidarCadWorkbench {
   private rafId = 0;
   private lastTelemetryEmitTs = 0;
   private disposed = false;
+  private canvasAbort: AbortController | null = null;
 
   constructor(
-    readonly glCanvas: HTMLCanvasElement,
+    glCanvas: HTMLCanvasElement,
     overlay2d: HTMLCanvasElement,
     profileCanvas: HTMLCanvasElement | null,
     private callbacks: WorkbenchCallbacks = {},
     initialPointCount = 2_500_000,
+    preferredBackend?: GraphicsBackend,
   ) {
+    this.glCanvas = glCanvas;
     this.overlay2d = overlay2d;
     this.profileCanvas = profileCanvas;
     this.renderer = new PointCloudRenderer(glCanvas);
@@ -159,15 +176,130 @@ export class LidarCadWorkbench {
     };
 
     this.telemetry = {
-      fps: 60, frameMs: 4, lastPickMs: 0.2, drawnPoints: this.cloud.count, totalPoints: this.cloud.count,
+      backend: 'webgl2',
+      backendDetail: 'WebGL2 · Hardware gl.POINTS + Scissor R32UI',
+      fps: 60, frameMs: 4, lastPickMs: 0.2,
+      drawnPoints: this.cloud.count, totalPoints: this.cloud.count,
       visibleNodes: this.cloud.nodes.length, culledNodes: 0,
       vramMb: Number(((this.cloud.count * 17) / (1024 * 1024)).toFixed(1)),
       hasEdl: true,
+      gpuGenerated: false,
+      maxSupportedPoints: this.renderer.maxSupportedPoints,
     };
+
     this.camera.setStandardView('iso', this.cloud.bounds);
-    this.bindEvents();
+    this.bindCanvasEvents(this.glCanvas);
+    window.addEventListener('keydown', this.onKeyDown);
     this.emitState();
     this.startLoop();
+
+    // Probe WebGPU availability asynchronously and auto-switch if requested via ?backend=webgpu
+    void isWebGpuSupported().then((res) => {
+      if (this.disposed) return;
+      this.webgpuSupported = res.supported;
+      this.webgpuStatusNote = res.supported
+        ? 'WebGPU Ready · Compute Software Rasterizer (up to 50M pts)'
+        : `WebGPU unavailable (${res.reason ?? 'unsupported browser'})`;
+      this.emitState();
+      if (preferredBackend === 'webgpu' && res.supported) {
+        void this.setBackend('webgpu');
+      }
+    });
+  }
+
+  /**
+   * Seamlessly switch live between WebGL2 (GLSL hardware gl.POINTS) and Pure WebGPU (WGSL Compute Software Rasterizer).
+   * Swaps a fresh canvas element because HTMLCanvasElement permanently locks to its first context API.
+   */
+  async setBackend(next: GraphicsBackend): Promise<boolean> {
+    if (this.disposed || this.switchingBackend || next === this.backend) return next === this.backend;
+    if (next === 'webgpu' && !this.webgpuSupported) {
+      const probe = await isWebGpuSupported();
+      this.webgpuSupported = probe.supported;
+      if (!probe.supported) {
+        this.statusMessage = `Pure WebGPU unavailable in this browser (${probe.reason ?? 'no adapter'}). Staying on WebGL2.`;
+        this.emitState();
+        return false;
+      }
+    }
+
+    this.switchingBackend = true;
+    this.statusMessage = next === 'webgpu'
+      ? 'Initializing Pure WebGPU Compute Software Rasterizer (WGSL)…'
+      : 'Switching back to WebGL2 (GLSL ES 3.00) renderer…';
+    this.emitState();
+
+    const parent = this.glCanvas.parentElement;
+    if (!parent) {
+      this.switchingBackend = false;
+      return false;
+    }
+
+    // Create fresh sibling canvas before disposing old context
+    const newCanvas = document.createElement('canvas');
+    newCanvas.className = this.glCanvas.className;
+    newCanvas.dataset.el = 'gl';
+
+    try {
+      let nextRenderer: IPointCloudRenderer;
+      if (next === 'webgpu') {
+        nextRenderer = await WebGpuPointCloudRenderer.create(newCanvas);
+      } else {
+        nextRenderer = new PointCloudRenderer(newCanvas);
+      }
+
+      // Swap canvas into DOM & dispose old renderer cleanly
+      parent.insertBefore(newCanvas, this.glCanvas);
+      const oldCanvas = this.glCanvas;
+      const oldRenderer = this.renderer;
+      this.glCanvas = newCanvas;
+      this.renderer = nextRenderer;
+      this.backend = next;
+      this.bindCanvasEvents(newCanvas);
+      oldRenderer.dispose?.();
+      oldCanvas.remove();
+
+      // Upload current CPU octree cloud (or re-generate GPU cloud if switching back to WebGL2 from >10M)
+      this.gpuGeneratedPoints = null;
+      this.renderer.uploadPointCloud(this.cloud);
+      if (this.config.pointBudget > this.renderer.maxSupportedPoints) {
+        this.config.pointBudget = this.cloud.count;
+      }
+
+      this.statusMessage = next === 'webgpu'
+        ? `Pure WebGPU Compute Rasterizer active (up to ${(this.renderer.maxSupportedPoints / 1_000_000).toFixed(0)}M pts, zero-pass 32-bit pick). Try 10M / 25M / 50M!`
+        : 'WebGL2 renderer active (Hardware gl.POINTS + MRT EDL + 17×17 Scissor RGBA32UI picking).';
+      this.switchingBackend = false;
+      this.emitState();
+      return true;
+    } catch (err) {
+      newCanvas.remove();
+      this.switchingBackend = false;
+      this.statusMessage = `Backend switch failed: ${err instanceof Error ? err.message : String(err)}`;
+      this.emitState();
+      return false;
+    }
+  }
+
+  /**
+   * WebGPU-Exclusive GPU Procedural Point-Cloud Scaling (10M / 25M / 50M points directly in VRAM in <50 ms!).
+   */
+  async generateWebGpuScale(targetPoints: number): Promise<void> {
+    if (this.backend !== 'webgpu') {
+      const ok = await this.setBackend('webgpu');
+      if (!ok) return;
+    }
+    if (!this.renderer.generateGpuPointCloud) return;
+
+    const clamped = Math.min(targetPoints, this.renderer.maxSupportedPoints);
+    this.statusMessage = `Dispatching WGSL compute generator for ${(clamped / 1_000_000).toFixed(0)}M SoMa LiDAR points directly into VRAM…`;
+    this.emitState();
+
+    const res = await this.renderer.generateGpuPointCloud(clamped);
+    this.gpuGeneratedPoints = res.count;
+    this.config.pointBudget = res.count;
+    this.statusMessage = `GPU-generated ${(res.count / 1_000_000).toFixed(1)}M points in ${res.genMs.toFixed(1)} ms (${res.vramMb} MB VRAM) · Schütz Compute Rasterizer active!`;
+    this.emitState();
   }
 
   getActivePlane(): ConstructionPlane | null {
@@ -177,6 +309,12 @@ export class LidarCadWorkbench {
 
   getSnapshot(): WorkbenchStateSnapshot {
     return {
+      backend: this.backend,
+      webgpuSupported: this.webgpuSupported,
+      webgpuStatusNote: this.webgpuStatusNote,
+      switchingBackend: this.switchingBackend,
+      gpuGeneratedPoints: this.gpuGeneratedPoints,
+      maxSupportedPoints: this.renderer.maxSupportedPoints,
       tool: this.tool,
       snapMode: this.snapMode,
       activeLayer: this.activeLayer,
@@ -195,7 +333,9 @@ export class LidarCadWorkbench {
       pointBudget: this.config.pointBudget,
       classMask: this.config.classMask,
       origin: this.origin,
-      sourceName: this.cloud.sourceName,
+      sourceName: this.gpuGeneratedPoints
+        ? `SoMa Corridor GPU Compute (${(this.gpuGeneratedPoints / 1_000_000).toFixed(1)}M pts)`
+        : this.cloud.sourceName,
       activePlane: this.getActivePlane(),
       doc: this.doc,
       hoverSnap: this.hoverSnap,
@@ -260,7 +400,7 @@ export class LidarCadWorkbench {
   toggleFloat32Jitter(simulate: boolean): void {
     this.config.simulateFloat32Jitter = simulate;
     this.statusMessage = simulate
-      ? 'Naive Float32 UTM active — notice ~0.25–0.5 m quantization steps at Northing 4,181,624 m!'
+      ? 'Naive Float32 UTM active — notice exact 0.25 m IEEE-754 quantization steps at Northing 4,181,624 m!'
       : 'Production RTC (Float64 anchor + local Float32 offset) — sub-millimeter stability restored.';
     this.emitState();
   }
@@ -361,7 +501,14 @@ export class LidarCadWorkbench {
   }
 
   regenerateDensity(pointCount: number): void {
+    // Above 10M (or when on WebGPU and choosing >=10M), use GPU Compute procedural generation!
+    if (pointCount >= 10_000_000 && (this.backend === 'webgpu' || pointCount > 10_000_000)) {
+      void this.generateWebGpuScale(pointCount);
+      return;
+    }
+
     const t0 = performance.now();
+    this.gpuGeneratedPoints = null;
     this.statusMessage = `Generating ${(pointCount / 1_000_000).toFixed(1)}M-point SoMa LiDAR corridor + spatial octree…`;
     this.emitState();
     this.cloud = generateSomaCorridorLiDAR(pointCount);
@@ -381,6 +528,7 @@ export class LidarCadWorkbench {
       this.emitState();
       const loaded = await loadPointCloudFile(file);
       this.cloud = loaded.cloud;
+      this.gpuGeneratedPoints = null;
       this.origin = loaded.origin;
       this.config.utmOrigin = [this.origin.easting, this.origin.northing, this.origin.elevation];
       this.config.clipEnabled = false;
@@ -389,6 +537,7 @@ export class LidarCadWorkbench {
         min: [...this.cloud.bounds.min],
         max: [...this.cloud.bounds.max],
       };
+      this.config.pointBudget = this.cloud.count;
       this.doc = { polylines: [], distances: [], clearances: [], planes: [], activePlaneId: null };
       this.renderer.uploadPointCloud(this.cloud);
       this.camera.setStandardView('iso', this.cloud.bounds);
@@ -414,11 +563,7 @@ export class LidarCadWorkbench {
     this.emitState();
   }
 
-  /**
-   * 1-Click Guided Requirement Demonstrations mapped directly to Mach9's job description!
-   */
   runShowcaseScenario(id: ShowcaseScenarioId): void {
-    // Reset transient modes cleanly first
     this.config.simulateFloat32Jitter = false;
     this.config.clipEnabled = false;
     this.config.sliceEnabled = false;
@@ -430,7 +575,7 @@ export class LidarCadWorkbench {
       case 'overview': {
         this.camera.setStandardView('iso', this.cloud.bounds);
         this.setTool('inspect');
-        this.statusMessage = 'SoMa Corridor Overview · 2.5M+ LiDAR points with Eye-Dome Lighting & live CAD deliverables.';
+        this.statusMessage = 'SoMa Corridor Overview · Toggle WebGL2 ↔ Pure WebGPU Compute in the top bar.';
         break;
       }
       case 'large-coords': {
@@ -440,7 +585,7 @@ export class LidarCadWorkbench {
         this.camera.pitch = 0.28;
         this.camera.distance = 8.5;
         this.config.simulateFloat32Jitter = true;
-        this.statusMessage = 'DEMO: Naive Float32 at Northing 4,181,624 m quantizes vertices into ~0.25 m blocks — toggle RTC Precision to restore mm fidelity!';
+        this.statusMessage = 'DEMO: Naive Float32 at Northing 4,181,624 m quantizes vertices into 0.25 m blocks — toggle RTC Precision to restore mm fidelity!';
         break;
       }
       case 'gpu-picking-snap': {
@@ -452,7 +597,7 @@ export class LidarCadWorkbench {
         this.snapMode = 'curb-edge';
         this.activeLayer = 'CURB_FLOWLINE';
         this.setTool('draft-polyline');
-        this.statusMessage = 'DEMO: Move mouse along the curb — 32-bit scissor GPU pick + PCA Curb Edge Snap locks onto the 15 cm gutter flowline!';
+        this.statusMessage = 'DEMO: Hover the curb — 32-bit GPU pick + PCA Curb Edge Snap locks onto the 15 cm gutter flowline!';
         break;
       }
       case 'ransac-plane': {
@@ -461,7 +606,6 @@ export class LidarCadWorkbench {
         this.camera.yaw = -0.62;
         this.camera.pitch = 0.42;
         this.camera.distance = 17.0;
-        // Run RANSAC on the eastbound roadway crown to demonstrate real residual math + heatmap
         const { xyz } = queryPointsInRadius(this.cloud, [-18, 2.5, -0.35], 3.2, 500);
         const plane = fitPlaneRansac(xyz, 0.03, 140, 'Roadway Crown Plane');
         if (plane) {
@@ -469,7 +613,7 @@ export class LidarCadWorkbench {
           this.doc.activePlaneId = plane.id;
           this.config.colorMode = 'plane-deviation';
           this.snapMode = 'plane-lock';
-          this.statusMessage = `DEMO: RANSAC plane fit (${plane.inlierCount} inliers, RMS ${plane.rmsErrorMm.toFixed(1)} mm, slope ${plane.slopePct.toFixed(2)}%) + ±60 mm deviation heatmap!`;
+          this.statusMessage = `DEMO: RANSAC plane fit (${plane.inlierCount} inliers, RMS ${plane.rmsErrorMm.toFixed(1)} mm, slope ${plane.slopePct.toFixed(2)}%) + ±60 mm heatmap!`;
         }
         break;
       }
@@ -495,7 +639,7 @@ export class LidarCadWorkbench {
         this.camera.distance = 22.0;
         this.config.colorMode = 'classification';
         this.setTool('measure-clearance');
-        this.statusMessage = 'DEMO: Overhead Catenary Wire Clearance (6.6 m PASS) · Click any yellow wire span to check clearance to roadway!';
+        this.statusMessage = 'DEMO: Overhead Catenary Wire Clearance (6.39 m PASS) · Click any yellow wire span to measure clearance to ground!';
         break;
       }
       case 'octree-lod': {
@@ -525,15 +669,40 @@ export class LidarCadWorkbench {
     }
   }
 
-  private handleCanvasClick(offsetX: number, offsetY: number): void {
-    const pick = this.renderer.pickAt(offsetX, offsetY, this.camera, this.config);
+  private async pickUniversal(offsetX: number, offsetY: number): Promise<PickHit | null> {
+    if (this.renderer.pickAtAsync) {
+      return this.renderer.pickAtAsync(offsetX, offsetY, this.camera, this.config);
+    }
+    return this.renderer.pickAt(offsetX, offsetY, this.camera, this.config);
+  }
+
+  private snapFromPick(hit: PickHit): SnapResult {
+    const res = resolveCadSnap(
+      this.cloud,
+      hit.position,
+      hit.pointIndex < this.cloud.count ? hit.pointIndex : 0,
+      this.snapMode,
+      this.doc,
+      this.getActivePlane(),
+    );
+    // Preserve true GPU-picked point index, class & intensity even for 50M GPU-generated points
+    return {
+      ...res,
+      pointIndex: hit.pointIndex,
+      pointClass: hit.pointClass,
+      pointIntensity: hit.pointIntensity,
+    };
+  }
+
+  private async handleCanvasClick(offsetX: number, offsetY: number): Promise<void> {
+    const pick = await this.pickUniversal(offsetX, offsetY);
     const activePlane = this.getActivePlane();
 
     let resolvedPos: Vec3 | null = null;
     let snapRes: SnapResult | null = null;
 
     if (pick) {
-      snapRes = resolveCadSnap(this.cloud, pick.position, pick.pointIndex, this.snapMode, this.doc, activePlane);
+      snapRes = this.snapFromPick(pick);
       resolvedPos = snapRes.position;
       this.hoverSnap = snapRes;
     } else if (activePlane) {
@@ -607,9 +776,13 @@ export class LidarCadWorkbench {
     this.emitState();
   }
 
-  private bindEvents(): void {
-    const el = this.glCanvas;
-    el.addEventListener('contextmenu', (e) => e.preventDefault());
+  private bindCanvasEvents(el: HTMLCanvasElement): void {
+    this.canvasAbort?.abort();
+    const ac = new AbortController();
+    this.canvasAbort = ac;
+    const sig = { signal: ac.signal };
+
+    el.addEventListener('contextmenu', (e) => e.preventDefault(), sig);
 
     el.addEventListener('pointerdown', (e) => {
       el.setPointerCapture(e.pointerId);
@@ -619,9 +792,13 @@ export class LidarCadWorkbench {
       this.dragStartY = e.clientY;
       this.dragMoved = false;
 
-      const rect = el.getBoundingClientRect();
-      const hit = this.renderer.pickAt(e.clientX - rect.left, e.clientY - rect.top, this.camera, this.config);
-      this.dragPivot = hit ? hit.position : this.camera.target;
+      // Use last hovered 3D point immediately for crisp pivot-on-pick orbit (works identically on WebGL2 & async WebGPU!)
+      this.dragPivot = this.hoverSnap?.position ?? this.camera.target;
+      if (!this.hoverSnap) {
+        const rect = el.getBoundingClientRect();
+        const syncHit = this.renderer.pickAt(e.clientX - rect.left, e.clientY - rect.top, this.camera, this.config);
+        if (syncHit) this.dragPivot = syncHit.position;
+      }
 
       if (e.button === 2 || e.button === 1 || e.shiftKey) {
         this.dragging = 'pan';
@@ -629,7 +806,7 @@ export class LidarCadWorkbench {
         this.dragging = 'orbit';
         this.camera.activePivot = this.dragPivot;
       }
-    });
+    }, sig);
 
     el.addEventListener('pointermove', (e) => {
       const rect = el.getBoundingClientRect();
@@ -652,25 +829,15 @@ export class LidarCadWorkbench {
         return;
       }
 
-      // Throttled sub-ms scissor GPU hover picking (~30 Hz) for silky live CAD snapping
       const now = performance.now();
-      if (now - this.lastHoverPickTs > 32) {
+      if (now - this.lastHoverPickTs > 36) {
         this.lastHoverPickTs = now;
-        const hit = this.renderer.pickAt(ox, oy, this.camera, this.config);
-        if (hit) {
-          this.hoverSnap = resolveCadSnap(
-            this.cloud,
-            hit.position,
-            hit.pointIndex,
-            this.snapMode,
-            this.doc,
-            this.getActivePlane(),
-          );
-        } else {
-          this.hoverSnap = null;
-        }
+        void this.pickUniversal(ox, oy).then((hit) => {
+          if (this.disposed || this.dragging !== 'none') return;
+          this.hoverSnap = hit ? this.snapFromPick(hit) : null;
+        });
       }
-    });
+    }, sig);
 
     el.addEventListener('pointerup', (e) => {
       if (el.hasPointerCapture(e.pointerId)) el.releasePointerCapture(e.pointerId);
@@ -679,28 +846,25 @@ export class LidarCadWorkbench {
       this.camera.activePivot = null;
       if (wasClick) {
         const rect = el.getBoundingClientRect();
-        this.handleCanvasClick(e.clientX - rect.left, e.clientY - rect.top);
+        void this.handleCanvasClick(e.clientX - rect.left, e.clientY - rect.top);
       }
-    });
+    }, sig);
 
     el.addEventListener('dblclick', () => {
       this.commitCurrentDraft();
-    });
+    }, sig);
 
     el.addEventListener('wheel', (e) => {
       e.preventDefault();
       this.camera.zoom(e.deltaY, this.hoverSnap?.position ?? null);
-    }, { passive: false });
+    }, { passive: false, signal: ac.signal });
 
-    // Drag & Drop .las / .ply / .xyz file loading
-    el.addEventListener('dragover', (e) => { e.preventDefault(); });
+    el.addEventListener('dragover', (e) => { e.preventDefault(); }, sig);
     el.addEventListener('drop', (e) => {
       e.preventDefault();
       const file = e.dataTransfer?.files?.[0];
       if (file) void this.loadLocalFile(file);
-    });
-
-    window.addEventListener('keydown', this.onKeyDown);
+    }, sig);
   }
 
   private onKeyDown = (e: KeyboardEvent): void => {
@@ -728,28 +892,29 @@ export class LidarCadWorkbench {
   private startLoop(): void {
     const tick = () => {
       if (this.disposed) return;
-      const activePlane = this.getActivePlane();
-      this.telemetry = this.renderer.render(
-        this.camera,
-        this.config,
-        this.doc,
-        this.draftPoints,
-        this.hoverSnap?.position ?? null,
-        activePlane,
-      );
-      this.draw2dHudLabels();
+      if (!this.switchingBackend) {
+        const activePlane = this.getActivePlane();
+        this.telemetry = this.renderer.render(
+          this.camera,
+          this.config,
+          this.doc,
+          this.draftPoints,
+          this.hoverSnap?.position ?? null,
+          activePlane,
+        );
+        this.draw2dHudLabels();
 
-      const now = performance.now();
-      if (now - this.lastTelemetryEmitTs > 120) {
-        this.lastTelemetryEmitTs = now;
-        this.callbacks.onTelemetry?.(this.telemetry, this.hoverSnap);
+        const now = performance.now();
+        if (now - this.lastTelemetryEmitTs > 120) {
+          this.lastTelemetryEmitTs = now;
+          this.callbacks.onTelemetry?.(this.telemetry, this.hoverSnap);
+        }
       }
       this.rafId = requestAnimationFrame(tick);
     };
     this.rafId = requestAnimationFrame(tick);
   }
 
-  /** Project 3D CAD measurement annotations & snap badges cleanly onto the 2D HUD canvas */
   private draw2dHudLabels(): void {
     const c = this.overlay2d;
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -801,7 +966,6 @@ export class LidarCadWorkbench {
       ctx.fillText(text, bx + padX, by + bh * 0.5 + 0.5);
     };
 
-    // Distance measurement pills
     for (const m of this.doc.distances) {
       const mid: Vec3 = [(m.a[0] + m.b[0]) * 0.5, (m.a[1] + m.b[1]) * 0.5, (m.a[2] + m.b[2]) * 0.5];
       const sp = project(mid);
@@ -810,7 +974,6 @@ export class LidarCadWorkbench {
       }
     }
 
-    // Wire clearance pills
     for (const cl of this.doc.clearances) {
       const mid: Vec3 = [cl.topPoint[0], cl.topPoint[1], (cl.topPoint[2] + cl.groundPoint[2]) * 0.5];
       const sp = project(mid);
@@ -819,7 +982,6 @@ export class LidarCadWorkbench {
       }
     }
 
-    // Drafted polyline length / area pills
     for (const poly of this.doc.polylines) {
       if (poly.points.length === 0) continue;
       const anchor = poly.points[Math.floor(poly.points.length / 2)];
@@ -832,7 +994,6 @@ export class LidarCadWorkbench {
       }
     }
 
-    // Active Construction Plane badge
     const activePlane = this.getActivePlane();
     if (activePlane) {
       const sp = project(activePlane.origin);
@@ -841,7 +1002,6 @@ export class LidarCadWorkbench {
       }
     }
 
-    // Live hover CAD snap reticle
     if (this.hoverSnap) {
       const sp = project(this.hoverSnap.position);
       if (sp) {
@@ -857,7 +1017,6 @@ export class LidarCadWorkbench {
     }
   }
 
-  /** Render live 2D Corridor Cross-Section Elevation Profile Strip */
   drawCrossSectionProfile(): void {
     const canvas = this.profileCanvas;
     if (!canvas || !this.config.sliceEnabled) return;
@@ -888,7 +1047,6 @@ export class LidarCadWorkbench {
     const latSpan = Math.max(1, slice.maxLat - slice.minLat);
     const zSpan = Math.max(2, slice.maxZ - slice.minZ);
 
-    // Subtle engineering grid
     ctx.strokeStyle = 'rgba(148, 163, 184, 0.14)';
     ctx.lineWidth = 1;
     for (let k = 0; k <= 4; k++) {
@@ -896,7 +1054,6 @@ export class LidarCadWorkbench {
       ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(padL + plotW, y); ctx.stroke();
     }
 
-    // Plot sliced LiDAR returns colored by ASPRS class
     const clsHex: Record<number, string> = {
       2: '#94a3b8', 11: '#38bdf8', 6: '#fb923c', 5: '#4ade80', 14: '#facc15', 15: '#c084fc', 1: '#e2e8f0',
     };
@@ -907,7 +1064,6 @@ export class LidarCadWorkbench {
       ctx.fillRect(lx, ly, 1.8, 1.8);
     }
 
-    // Axis labels
     ctx.fillStyle = '#94a3b8';
     ctx.font = '500 10px "JetBrains Mono", ui-monospace, monospace';
     ctx.fillText(`2D CROSS-SECTION PROFILE · ${this.config.sliceAxis.toUpperCase()} = ${this.config.slicePos.toFixed(1)} m ± ${this.config.sliceHalfThick.toFixed(2)} m (${slice.count.toLocaleString()} pts)`, padL, 12);
@@ -920,7 +1076,9 @@ export class LidarCadWorkbench {
   dispose(): void {
     this.disposed = true;
     cancelAnimationFrame(this.rafId);
+    this.canvasAbort?.abort();
     window.removeEventListener('keydown', this.onKeyDown);
+    this.renderer.dispose?.();
   }
 }
 

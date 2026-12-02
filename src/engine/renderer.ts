@@ -10,6 +10,13 @@ import { type PointCloudData, selectVisibleLODChunks } from './octree';
 import { type CadCamera } from './camera';
 import { type CadDocument, CAD_LAYER_COLORS } from './cadTools';
 import {
+  type ColorMode,
+  type FrameTelemetry,
+  type IPointCloudRenderer,
+  type PickHit,
+  type RenderConfig,
+} from './rendererTypes';
+import {
   EDL_FS,
   EDL_VS,
   OVERLAY_FS,
@@ -21,45 +28,7 @@ import {
   POINT_CLOUD_VS,
 } from './shaders';
 
-export type ColorMode = 'rgb' | 'elevation' | 'intensity' | 'classification' | 'plane-deviation';
-
-export interface RenderConfig {
-  colorMode: ColorMode;
-  pointSize: number;
-  pointBudget: number;
-  edlEnabled: boolean;
-  edlStrength: number;
-  edlRadius: number;
-  simulateFloat32Jitter: boolean;
-  utmOrigin: Vec3;
-  clipEnabled: boolean;
-  clipInvert: boolean;
-  clipBox: AABB;
-  sliceEnabled: boolean;
-  sliceAxis: 'x' | 'y';
-  slicePos: number;
-  sliceHalfThick: number;
-  showOctreeBounds: boolean;
-  classMask: number;
-}
-
-export interface FrameTelemetry {
-  fps: number;
-  frameMs: number;
-  lastPickMs: number;
-  drawnPoints: number;
-  totalPoints: number;
-  visibleNodes: number;
-  culledNodes: number;
-  vramMb: number;
-  hasEdl: boolean;
-}
-
-export interface PickHit {
-  pointIndex: number;
-  position: Vec3;
-  pickMs: number;
-}
+export type { ColorMode, FrameTelemetry, PickHit, RenderConfig };
 
 interface OverlayBatch {
   lineVertices: number[]; // x, y, z, r, g, b, a
@@ -109,7 +78,9 @@ function hexToRgba(hex: string, alpha = 1): [number, number, number, number] {
   return [((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255, alpha];
 }
 
-export class PointCloudRenderer {
+export class PointCloudRenderer implements IPointCloudRenderer {
+  readonly backend = 'webgl2' as const;
+  readonly maxSupportedPoints = 10_000_000;
   readonly gl: WebGL2RenderingContext;
   private pointProg: WebGLProgram;
   private edlProg: WebGLProgram | null = null;
@@ -442,6 +413,8 @@ export class PointCloudRenderer {
     this.fpsAccum += 1;
 
     return {
+      backend: 'webgl2',
+      backendDetail: 'WebGL2 · Hardware gl.POINTS + Scissor R32UI',
       fps: Math.round(this.currentFps),
       frameMs: Number(this.lastFrameMs.toFixed(2)),
       lastPickMs: Number(this.lastPickMs.toFixed(2)),
@@ -451,6 +424,8 @@ export class PointCloudRenderer {
       culledNodes: this.lastDrawStats.culledNodes,
       vramMb: Number((((this.cloud?.count ?? 0) * 17) / (1024 * 1024)).toFixed(1)),
       hasEdl: Boolean(useEdlFbo && config.edlEnabled),
+      gpuGenerated: false,
+      maxSupportedPoints: this.maxSupportedPoints,
     };
   }
 
@@ -556,8 +531,32 @@ export class PointCloudRenderer {
     return {
       pointIndex,
       position: [this.cloud.positions[p3], this.cloud.positions[p3 + 1], this.cloud.positions[p3 + 2]],
+      pointClass: this.cloud.rgba[pointIndex * 4 + 3],
+      pointIntensity: this.cloud.intensity[pointIndex],
       pickMs,
     };
+  }
+
+  dispose(): void {
+    const gl = this.gl;
+    if (this.cloudVao) gl.deleteVertexArray(this.cloudVao);
+    if (this.posBuf) gl.deleteBuffer(this.posBuf);
+    if (this.colorBuf) gl.deleteBuffer(this.colorBuf);
+    if (this.intenBuf) gl.deleteBuffer(this.intenBuf);
+    if (this.mainFbo) gl.deleteFramebuffer(this.mainFbo);
+    if (this.pickFbo) gl.deleteFramebuffer(this.pickFbo);
+    if (this.colorTex) gl.deleteTexture(this.colorTex);
+    if (this.depthValTex) gl.deleteTexture(this.depthValTex);
+    if (this.pickTex) gl.deleteTexture(this.pickTex);
+    if (this.depthRb) gl.deleteRenderbuffer(this.depthRb);
+    if (this.pickDepthRb) gl.deleteRenderbuffer(this.pickDepthRb);
+    gl.deleteBuffer(this.overlayBuf);
+    gl.deleteVertexArray(this.overlayVao);
+    gl.deleteVertexArray(this.emptyVao);
+    gl.deleteProgram(this.pointProg);
+    if (this.edlProg) gl.deleteProgram(this.edlProg);
+    gl.deleteProgram(this.pickProg);
+    gl.deleteProgram(this.overlayProg);
   }
 
   private renderCadOverlays(
