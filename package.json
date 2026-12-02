@@ -1,0 +1,19 @@
+{
+  "name": "mach9-lidar-cad",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Browser-based WebGL2 LiDAR Point-Cloud & CAD Deliverable Workbench + Mach9 Software Engineer (3D Graphics) Application Showcase by Eric Levin",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "typescript": "^5.8.2",
+    "vite": "^6.2.0",
+    "vitest": "^3.0.8"
+  }
+}

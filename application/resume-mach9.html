@@ -1,0 +1,207 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<title>Eric Levin — Resume (Mach9 · Software Engineer, 3D Graphics)</title>
+<style>
+  @page { size: letter; margin: 0.34in 0.44in; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif;
+    color: #111827;
+    background: #fff;
+    font-size: 8.85pt;
+    line-height: 1.29;
+  }
+  a { color: #1d4ed8; text-decoration: none; }
+  header {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-end;
+    border-bottom: 2px solid #1e3a8a;
+    padding-bottom: 5px;
+    margin-bottom: 7px;
+  }
+  h1 {
+    margin: 0;
+    font-size: 18pt;
+    letter-spacing: -0.02em;
+    color: #0f172a;
+    line-height: 1.04;
+  }
+  .subtitle {
+    margin-top: 2px;
+    font-size: 9.4pt;
+    font-weight: 600;
+    color: #215db0;
+  }
+  .contact {
+    text-align: right;
+    font-size: 8.1pt;
+    color: #374151;
+    line-height: 1.38;
+  }
+  .contact strong { color: #111827; }
+  h2 {
+    margin: 6px 0 3px;
+    font-size: 9pt;
+    text-transform: uppercase;
+    letter-spacing: 0.07em;
+    color: #1e3a8a;
+    border-bottom: 1px solid #cbd5e1;
+    padding-bottom: 1.5px;
+  }
+  .summary {
+    margin: 0 0 5px;
+    color: #1f2937;
+  }
+  .skills-grid {
+    display: grid;
+    grid-template-columns: 1fr;
+    gap: 1.5px;
+    margin-bottom: 3px;
+    font-size: 8.5pt;
+  }
+  .skills-grid strong { color: #0f172a; }
+  .item { margin-bottom: 4.5px; }
+  .item-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 8px;
+  }
+  .item-title { font-weight: 700; color: #0f172a; font-size: 9pt; }
+  .item-org { font-weight: 600; color: #215db0; }
+  .item-meta { font-size: 8pt; color: #4b5563; white-space: nowrap; }
+  ul { margin: 1.5px 0 0; padding-left: 14px; }
+  li { margin-bottom: 1.5px; color: #1f2937; }
+  .proj-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 5px 12px;
+  }
+  .proj-box {
+    border-left: 2.5px solid #215db0;
+    padding-left: 6px;
+  }
+  .proj-box strong { font-size: 8.7pt; color: #0f172a; }
+  .proj-box .url { font-size: 7.8pt; color: #1d4ed8; font-family: ui-monospace, Menlo, monospace; }
+  .proj-box p { margin: 1.5px 0 0; font-size: 8.2pt; color: #374151; }
+  .edu-row {
+    display: flex;
+    justify-content: space-between;
+    margin-bottom: 1.5px;
+    font-size: 8.7pt;
+  }
+</style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>Eric Levin</h1>
+      <div class="subtitle">Software Engineer · 3D Graphics, Browser Renderers &amp; Spatial Systems</div>
+    </div>
+    <div class="contact">
+      <div><strong>San Francisco, CA 94117</strong> (In-person SoMa ready)</div>
+      <div>ericrius1@gmail.com · (614) 638-5552</div>
+      <div><a href="https://www.ericlevin.dev/mach9/">ericlevin.dev/mach9</a> · <a href="https://github.com/ericrius1">github.com/ericrius1</a> · <a href="https://www.linkedin.com/in/eric-l-682b0528/">linkedin.com/in/eric-l-682b0528</a></div>
+    </div>
+  </header>
+
+  <p class="summary">
+    Hands-on 3D graphics engineer (M.S. CS, University of Utah) specializing in custom browser rendering engines, 3D math, large-coordinate geospatial worlds, and interactive GPU geometry tools. Proven shipping production WebGL/WebGPU, TypeScript, GLSL/WGSL, Three.js, and C++ systems across NVIDIA, High Fidelity, TribeXR, and custom open-source engines.
+  </p>
+
+  <h2>Technical Skills</h2>
+  <div class="skills-grid">
+    <div><strong>Browser Graphics &amp; Shaders:</strong> TypeScript, WebGL2, GLSL ES 3.00, WebGPU, WGSL, Three.js / TSL, Custom Render Graphs, Eye-Dome Lighting (EDL), R32UI GPU Picking, Multi-Draw Indirect, TAAU</div>
+    <div><strong>3D Math, Geometry &amp; Geospatial:</strong> Linear Algebra, Projections &amp; Transforms, Float64 RTC / DF64 Large-Coordinate Rendering, Spatial Octrees &amp; Frustum LOD, RANSAC Plane Fit, Jacobi PCA Edge/Surface Snapping, ECEF/UTM, PMTiles, LAS/PLY/DXF/GeoJSON</div>
+    <div><strong>Systems &amp; Engines:</strong> C++, C#, Python, WebAssembly (Box3D), Unreal Engine, Unity, Blender, GPU Profiling &amp; Frame-Budget Pacing, WebCodecs NVENC</div>
+  </div>
+
+  <h2>Featured 3D Graphics &amp; Geospatial Projects (Live Demos &amp; Source)</h2>
+  <div class="proj-grid">
+    <div class="proj-box">
+      <strong>Surveyor Engine — Browser LiDAR-to-CAD Workbench</strong> · <span class="url">ericlevin.dev/mach9</span>
+      <p>Zero-framework TypeScript + WebGL2 engine built for Mach9's problem space: 1.5M–10M pt SoMa corridor octree LOD, EDL, &lt;0.3 ms 17×17 scissor-clipped R32UI GPU picking (0 B extra VRAM), Float64 NAD83 UTM RTC vs. Float32 jitter toggle, RANSAC plane fit + ±60 mm heatmap, PCA curb snapping, cross-section 2D profile slicer, .LAS/.PLY loader &amp; AutoCAD .DXF export.</p>
+    </div>
+    <div class="proj-box">
+      <strong>weft &amp; loom — Custom WebGPU Engine</strong> · <span class="url">github.com/ericrius1/weft</span>
+      <p>Production TypeScript WebGPU render graph with compile-time typed WGSL reflection (Vite plugin), double-precision TAAU reprojection, GPU-driven multi-draw indirect, clustered lighting, L1 SH irradiance probes, streamed terrain, and mobile frame-budget pacing.</p>
+    </div>
+    <div class="proj-box">
+      <strong>Earth / World — Planetary Geospatial Engine</strong> · <span class="url">ericlevin.dev/earth</span>
+      <p>Seamless street-to-orbit 3D Earth streaming 1.83B Overture building footprints via 866 PMTiles shards, ECEF/floating-origin precision, and a strict zero-idle-cost spatial LRU architecture ("only what's near runs").</p>
+    </div>
+    <div class="proj-box">
+      <strong>Universe &amp; Cell + 4D Gaussian Splatting</strong> · <span class="url">ericlevin.dev/universe · /gaussian</span>
+      <p>35 orders of magnitude continuous zoom (10²⁷ m to 10⁻⁹ m) via Float64 nested coordinate frames &amp; analytic cross-section wedge clipping; plus a browser 4D Gaussian Splatting viewer streaming calibrated multi-camera binary chunks.</p>
+    </div>
+  </div>
+
+  <h2>Experience</h2>
+
+  <div class="item">
+    <div class="item-head">
+      <div><span class="item-title">Independent 3D Graphics &amp; Engine Engineer</span> · <span class="item-org">ericlevin.dev (Open-Source &amp; Production Web Graphics)</span></div>
+      <div class="item-meta">2024 – Present · San Francisco, CA</div>
+    </div>
+    <ul>
+      <li>Architected and maintained <strong>weft / loom</strong> (TypeScript/WebGPU) powering five live browser 3D worlds, resolving Z-fighting, binding-budget limits, double-precision temporal reprojection, and mobile GPU frame pacing.</li>
+      <li>Built planetary-scale geospatial streaming (<strong>Earth</strong>), floating-origin multi-scale rendering (<strong>Universe</strong>), first-principles GPU algorithm essays (<strong>Algorythmic Explorations</strong>: FFT gravity, SPH + marching squares, ray marching), and <strong>Box3D WASM</strong> physics demos.</li>
+    </ul>
+  </div>
+
+  <div class="item">
+    <div class="item-head">
+      <div><span class="item-title">Lead Engineer / Immersive 3D Developer</span> · <span class="item-org">TribeXR / TribeVR</span></div>
+      <div class="item-meta">2019 – 2024 · San Francisco, CA</div>
+    </div>
+    <ul>
+      <li>Lead engineer for TribeXR's flagship real-time 3D/VR DJ performance &amp; training platform used by students worldwide; built core Unreal Engine spatial interaction, responsive lighting, and low-latency controller systems.</li>
+      <li>Delivered foundational product engineering securing &gt;$500K in early-stage funding and strategic investment from AlphaTheta (Pioneer DJ).</li>
+    </ul>
+  </div>
+
+  <div class="item">
+    <div class="item-head">
+      <div><span class="item-title">WebGL Developer / Interactive Systems Architect</span> · <span class="item-org">OrbLand</span></div>
+      <div class="item-meta">2019 – 2023 · San Francisco, CA</div>
+    </div>
+    <ul>
+      <li>Architected performant custom WebGL / GLSL / Three.js real-time shader systems shipped across five commercial releases (&gt;$50K revenue).</li>
+    </ul>
+  </div>
+
+  <div class="item">
+    <div class="item-head">
+      <div><span class="item-title">Developer Advocate &amp; Real-Time Experience Engineer</span> · <span class="item-org">NVIDIA</span></div>
+      <div class="item-meta">2017 – 2019 · Santa Clara / SF, CA</div>
+    </div>
+    <ul>
+      <li>Engineered interactive GPU demonstrations combining real-time 3D graphics with GANs and Deep Reinforcement Learning agents; delivered NVIDIA Deep Learning Institute workshops and presented at <strong>SIGGRAPH</strong> and <strong>O'Reilly AI Conference</strong>.</li>
+    </ul>
+  </div>
+
+  <div class="item">
+    <div class="item-head">
+      <div><span class="item-title">Co-Founder &amp; Lead Developer</span> · <span class="item-org">Juno VR</span> <span style="color:#6b7280;font-weight:400">(2016–2018)</span> &nbsp;|&nbsp; <span class="item-title">Senior Prototyper / SWE</span> · <span class="item-org">High Fidelity</span> <span style="color:#6b7280;font-weight:400">(2015–2016)</span></div>
+      <div class="item-meta">San Francisco, CA</div>
+    </div>
+    <ul>
+      <li>Built real-time networked 3D spatial tools in C++, JavaScript, Three.js, and WebXR at High Fidelity (1st Place: High Fidelity VR Hackathon &amp; Microsoft AVXR Hackathon); built Unreal Engine clinical VR (<em>Spaceburgers</em>) deployed at Stanford Children's Hospital at Juno VR.</li>
+    </ul>
+  </div>
+
+  <h2>Education</h2>
+  <div class="edu-row">
+    <div><strong>University of Utah</strong> — <strong>M.S. in Computer Science</strong></div>
+    <div class="item-meta">Salt Lake City, UT</div>
+  </div>
+  <div class="edu-row">
+    <div><strong>Washington University in St. Louis</strong> — <strong>B.S. in Neuroscience</strong></div>
+    <div class="item-meta">St. Louis, MO</div>
+  </div>
+</body>
+</html>
