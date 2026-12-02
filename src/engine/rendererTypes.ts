@@ -1,71 +1,92 @@
-import type { AABB, ConstructionPlane, Vec3 } from './math';
-import type { PointCloudData } from './octree';
-import type { CadCamera } from './camera';
-import type { CadDocument } from './cadTools';
+import type { AABB, Vec3 } from './math';
+import type { HardwareProfileId } from './profiles';
 
-export type GraphicsBackend = 'webgl2' | 'webgpu';
+export type RenderStyle = 'points' | 'surfels';
 
-export type ColorMode = 'rgb' | 'elevation' | 'intensity' | 'classification' | 'plane-deviation';
+export type ColorMode =
+  | 'solarpunk'
+  | 'rgb'
+  | 'plane-deviation'
+  | 'elevation'
+  | 'intensity'
+  | 'classification';
+
+export const ASPRS_CLASS = {
+  UNCLASSIFIED: 1,
+  GROUND: 2,
+  VEGETATION: 5,
+  BUILDING: 6,
+  WIRE: 14,
+  ROAD: 11,
+  CURB: 17,
+} as const;
+
+export const ASPRS_CLASS_LABELS: Record<number, string> = {
+  1: 'Unclassified / Landmark',
+  2: 'Ground / Promenade',
+  5: 'Vegetation / Canopy',
+  6: 'Architecture / Rotunda',
+  11: 'Road Surface',
+  14: 'Cable / Overhead Wire',
+  17: 'Curb / Retaining Edge',
+};
 
 export interface RenderConfig {
+  renderStyle: RenderStyle;
   colorMode: ColorMode;
-  pointSize: number;
-  pointBudget: number;
   edlEnabled: boolean;
   edlStrength: number;
-  edlRadius: number;
+  lodEnabled: boolean;
+  holeFillEnabled: boolean;
   simulateFloat32Jitter: boolean;
   utmOrigin: Vec3;
-  clipEnabled: boolean;
-  clipInvert: boolean;
-  clipBox: AABB;
   sliceEnabled: boolean;
   sliceAxis: 'x' | 'y';
   slicePos: number;
   sliceHalfThick: number;
-  showOctreeBounds: boolean;
-  classMask: number;
+  clipEnabled: boolean;
+  clipBox: AABB;
 }
 
 export interface FrameTelemetry {
-  backend: GraphicsBackend;
-  backendDetail: string;
+  profileId: HardwareProfileId;
+  profileLabel: string;
+  gpuName: string;
+  renderStyle: RenderStyle;
   fps: number;
   frameMs: number;
+  gpuPassMs: number; // Real GPU timestamp query ms when supported, else -1
   lastPickMs: number;
-  drawnPoints: number;
   totalPoints: number;
-  visibleNodes: number;
-  culledNodes: number;
+  drawnPoints: number;
+  visibleBatches: number;
+  totalBatches: number;
+  farBatches: number;
+  nearBatches: number;
+  shardCount: number;
   vramMb: number;
-  hasEdl: boolean;
-  gpuGenerated: boolean;
-  maxSupportedPoints: number;
+  surfelCount: number;
+  lodEnabled: boolean;
+  genMs: number;
+  isGenerating: boolean;
+  genProgress: number; // 0..1
 }
 
 export interface PickHit {
   pointIndex: number;
   position: Vec3;
+  normal: Vec3;
   pointClass: number;
   pointIntensity: number;
+  materialId: number;
   pickMs: number;
 }
 
-export interface IPointCloudRenderer {
-  readonly backend: GraphicsBackend;
-  readonly canvas: HTMLCanvasElement;
-  readonly maxSupportedPoints: number;
-  uploadPointCloud(cloud: PointCloudData): void;
-  generateGpuPointCloud?(targetPoints: number): Promise<{ count: number; genMs: number; vramMb: number }>;
-  render(
-    camera: CadCamera,
-    config: RenderConfig,
-    doc: CadDocument,
-    activeDraftPoints: Vec3[],
-    hoverSnapPos: Vec3 | null,
-    activePlane: ConstructionPlane | null,
-  ): FrameTelemetry;
-  pickAt(clientOffsetX: number, clientOffsetY: number, camera: CadCamera, config: RenderConfig): PickHit | null;
-  pickAtAsync?(clientOffsetX: number, clientOffsetY: number, camera: CadCamera, config: RenderConfig): Promise<PickHit | null>;
-  dispose?(): void;
+export interface GpuPointSample {
+  xyz: number[]; // flat [x0,y0,z0, ...]
+  normals: number[];
+  classes: number[];
+  intensities: number[];
+  count: number;
+  queryMs: number;
 }

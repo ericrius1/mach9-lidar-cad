@@ -14,7 +14,7 @@ import {
   add3,
 } from './math';
 import { type PointCloudData, queryPointsInRadius } from './octree';
-import { ASPRS_CLASS } from './lidarGenerator';
+import { ASPRS_CLASS, type GpuPointSample } from './rendererTypes';
 
 export type CadTool =
   | 'inspect'
@@ -303,7 +303,7 @@ export function createDistanceMeasurement(a: Vec3, b: Vec3): DistanceMeasurement
  * vertical cylinder directly beneath it to compute exact civil vertical clearance.
  */
 export function computeVerticalClearance(cloud: PointCloudData, topPoint: Vec3): ClearanceMeasurement {
-  const groundClasses = new Set<number>([ASPRS_CLASS.GROUND, ASPRS_CLASS.ROAD_CURB]);
+  const groundClasses = new Set<number>([ASPRS_CLASS.GROUND, ASPRS_CLASS.ROAD, ASPRS_CLASS.CURB]);
   // Search cylinder beneath topPoint by probing at estimated ground elevation
   let bestGroundZ = Infinity;
   let found = false;
@@ -519,4 +519,154 @@ export function exportDeliverablesToGeoJSON(doc: CadDocument, origin: SurveyOrig
     crs: { type: 'name', properties: { name: origin.epsg } },
     features,
   }, null, 2);
+}
+
+/**
+ * GPU-backed CAD Snapping on up to 500M stored WebGPU points:
+ * Refines a zero-pass GPU-picked point using exact 20-bit (~8 µm) neighborhood points
+ * returned by `QUERY_WGSL` (Jacobi PCA curb/breakline snap, linear feature snap, or surface denoise).
+ */
+export function resolveGpuCadSnap(
+  sample: GpuPointSample | null,
+  rawPos: Vec3,
+  pointIndex: number,
+  cls: number,
+  inten: number,
+  pcaSnapEnabled: boolean,
+  doc: CadDocument,
+  activePlane: ConstructionPlane | null,
+): SnapResult {
+  // Check magnetic CAD vertex snap first (within 0.35m)
+  let bestVertex: Vec3 | null = null;
+  let bestDist = 0.35;
+  for (const poly of doc.polylines) {
+    for (const pt of poly.points) {
+      const d = dist3(rawPos, pt);
+      if (d < bestDist) {
+        bestDist = d;
+        bestVertex = pt;
+      }
+    }
+  }
+  if (bestVertex) {
+    return {
+      position: [...bestVertex],
+      rawPosition: rawPos,
+      modeUsed: 'cad-vertex',
+      confidence: 1.0,
+      detail: 'Snapped to CAD Vertex',
+      pointIndex,
+      pointClass: cls,
+      pointIntensity: inten,
+      deltaMm: bestDist * 1000,
+    };
+  }
+
+  if (pcaSnapEnabled && sample && sample.count >= 16) {
+    const xyz = sample.xyz;
+    const n = sample.count;
+    let minZ = Infinity, maxZ = -Infinity;
+    for (let i = 0; i < n; i++) {
+      const z = xyz[i * 3 + 2];
+      if (z < minZ) minZ = z;
+      if (z > maxZ) maxZ = z;
+    }
+    const zSpan = maxZ - minZ;
+
+    // Detect crisp curb / vertical step breakline (8 cm – 45 cm)
+    if (zSpan > 0.08 && zSpan < 0.45) {
+      const zMid = minZ + zSpan * 0.5;
+      const band: number[] = [];
+      for (let i = 0; i < n; i++) {
+        const z = xyz[i * 3 + 2];
+        if (Math.abs(z - zMid) <= zSpan * 0.34) {
+          band.push(xyz[i * 3], xyz[i * 3 + 1], z);
+        }
+      }
+      if (band.length >= 12) {
+        const pca = computePCA(band);
+        const dir = pca.vectors[0];
+        const t = dot3(sub3(rawPos, pca.centroid), dir);
+        const onLine = add3(pca.centroid, scale3(dir, t));
+        const topSnap = rawPos[2] > zMid;
+        const edgePt: Vec3 = [onLine[0], onLine[1], topSnap ? maxZ - 0.008 : minZ + 0.008];
+        return {
+          position: edgePt,
+          rawPosition: rawPos,
+          modeUsed: 'curb-edge',
+          confidence: 0.96,
+          detail: topSnap ? `PCA Curb Top (ΔZ ${(zSpan * 100).toFixed(1)} cm)` : `PCA Gutter Flowline (ΔZ ${(zSpan * 100).toFixed(1)} cm)`,
+          pointIndex,
+          pointClass: cls,
+          pointIntensity: inten,
+          deltaMm: dist3(rawPos, edgePt) * 1000,
+        };
+      }
+    }
+
+    // Check PCA linearity (wires, columns, bridge cables) vs planar surface denoise
+    const pca = computePCA(xyz);
+    const linearity = (pca.values[0] - pca.values[1]) / Math.max(1e-9, pca.values[0]);
+    if (linearity > 0.62) {
+      const dir = pca.vectors[0];
+      const t = dot3(sub3(rawPos, pca.centroid), dir);
+      const onLine = add3(pca.centroid, scale3(dir, t));
+      return {
+        position: onLine,
+        rawPosition: rawPos,
+        modeUsed: 'curb-edge',
+        confidence: linearity,
+        detail: `PCA Linear Axis (${(linearity * 100).toFixed(0)}%)`,
+        pointIndex,
+        pointClass: cls,
+        pointIntensity: inten,
+        deltaMm: dist3(rawPos, onLine) * 1000,
+      };
+    }
+
+    // Surface denoise onto local PCA tangent plane
+    const normal = pca.vectors[2];
+    const d = dot3(sub3(rawPos, pca.centroid), normal);
+    const denoised = sub3(rawPos, scale3(normal, d));
+    return {
+      position: denoised,
+      rawPosition: rawPos,
+      modeUsed: 'surface-denoise',
+      confidence: 0.94,
+      detail: `PCA Surface Denoise (${n} GPU pts, Δ${(Math.abs(d) * 1000).toFixed(1)} mm)`,
+      pointIndex,
+      pointClass: cls,
+      pointIntensity: inten,
+      deltaMm: Math.abs(d) * 1000,
+    };
+  }
+
+  if (activePlane && pcaSnapEnabled) {
+    const projected = projectPointToPlane(rawPos, activePlane);
+    if (dist3(rawPos, projected) < 0.12) {
+      return {
+        position: projected,
+        rawPosition: rawPos,
+        modeUsed: 'plane-lock',
+        confidence: 0.98,
+        detail: `Locked to ${activePlane.name}`,
+        pointIndex,
+        pointClass: cls,
+        pointIntensity: inten,
+        deltaMm: dist3(rawPos, projected) * 1000,
+      };
+    }
+  }
+
+  return {
+    position: [...rawPos],
+    rawPosition: rawPos,
+    modeUsed: 'nearest',
+    confidence: 0.9,
+    detail: '20-bit GPU Pick (~8 µm)',
+    pointIndex,
+    pointClass: cls,
+    pointIntensity: inten,
+    deltaMm: 0,
+  };
 }

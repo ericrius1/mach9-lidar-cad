@@ -115,7 +115,7 @@
 
   <h2>Technical Skills</h2>
   <div class="skills-grid">
-    <div><strong>Browser Graphics &amp; Shaders:</strong> TypeScript, WebGL2, GLSL ES 3.00, WebGPU, WGSL, Three.js / TSL, Custom Render Graphs, Eye-Dome Lighting (EDL), R32UI GPU Picking, Multi-Draw Indirect, TAAU</div>
+    <div><strong>Browser Graphics &amp; Shaders:</strong> TypeScript, WebGPU, WGSL Compute, WebGL2, GLSL, Three.js / TSL, Custom Render Graphs, Schütz Point Rasterization, 2D/3D Gaussian Splatting (EWA), Eye-Dome Lighting (EDL), Multi-Draw Indirect, TAAU</div>
     <div><strong>3D Math, Geometry &amp; Geospatial:</strong> Linear Algebra, Projections &amp; Transforms, Float64 RTC / DF64 Large-Coordinate Rendering, Spatial Octrees &amp; Frustum LOD, RANSAC Plane Fit, Jacobi PCA Edge/Surface Snapping, ECEF/UTM, PMTiles, LAS/PLY/DXF/GeoJSON</div>
     <div><strong>Systems &amp; Engines:</strong> C++, C#, Python, WebAssembly (Box3D), Unreal Engine, Unity, Blender, GPU Profiling &amp; Frame-Budget Pacing, WebCodecs NVENC</div>
   </div>
@@ -123,8 +123,8 @@
   <h2>Featured 3D Graphics &amp; Geospatial Projects (Live Demos &amp; Source)</h2>
   <div class="proj-grid">
     <div class="proj-box">
-      <strong>Surveyor Engine — Browser LiDAR-to-CAD Workbench</strong> · <span class="url">ericlevin.dev/mach9</span>
-      <p>Zero-framework TypeScript + WebGL2 engine built for Mach9's problem space: 1.5M–10M pt SoMa corridor octree LOD, EDL, &lt;0.3 ms 17×17 scissor-clipped R32UI GPU picking (0 B extra VRAM), Float64 NAD83 UTM RTC vs. Float32 jitter toggle, RANSAC plane fit + ±60 mm heatmap, PCA curb snapping, cross-section 2D profile slicer, .LAS/.PLY loader &amp; AutoCAD .DXF export.</p>
+      <strong>Surveyor Engine — Pure WebGPU 500M-Pt LiDAR &amp; 2D Surfels</strong> · <span class="url">ericlevin.dev/mach9</span>
+      <p>Zero-dependency TypeScript + Pure WebGPU WGSL compute engine built for Mach9: Schütz HPG 2022 4B/8B adaptive-precision rasterizer scaling from Lite (10M) &amp; Air M5 (50M) to M3 Max (150M) and RTX 5090 (500M stored 20-bit pts, 7.45 GiB VRAM, 3.8 ms GPU), unified order-independent 2D Gaussian Surfels + 3DGS .PLY export, zero-pass picking, Float64 UTM RTC, GPU-queried RANSAC/PCA &amp; AutoCAD .DXF export.</p>
     </div>
     <div class="proj-box">
       <strong>weft &amp; loom — Custom WebGPU Engine</strong> · <span class="url">github.com/ericrius1/weft</span>

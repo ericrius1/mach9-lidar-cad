@@ -144,6 +144,67 @@ export function mat4Perspective(fovRad: number, aspect: number, near: number, fa
   return m;
 }
 
+/** WebGPU [0, 1] clip-space perspective projection (near -> 0.0, far -> 1.0) */
+export function mat4PerspectiveWebGPU(fovRad: number, aspect: number, near: number, far: number): Float32Array {
+  const f = 1.0 / Math.tan(fovRad * 0.5);
+  const nf = 1 / (near - far);
+  const m = new Float32Array(16);
+  m[0] = f / Math.max(aspect, 1e-4);
+  m[5] = f;
+  m[10] = far * nf;
+  m[11] = -1;
+  m[14] = far * near * nf;
+  return m;
+}
+
+/** WebGPU [0, 1] clip-space orthographic projection (near -> 0.0, far -> 1.0) */
+export function mat4OrthoWebGPU(
+  left: number,
+  right: number,
+  bottom: number,
+  top: number,
+  near: number,
+  far: number,
+): Float32Array {
+  const m = new Float32Array(16);
+  const lr = 1 / (left - right);
+  const bt = 1 / (bottom - top);
+  const nf = 1 / (near - far);
+  m[0] = -2 * lr;
+  m[5] = -2 * bt;
+  m[10] = nf;
+  m[12] = (left + right) * lr;
+  m[13] = (top + bottom) * bt;
+  m[14] = near * nf;
+  m[15] = 1;
+  return m;
+}
+
+/**
+ * Gribb–Hartmann 6-plane frustum extraction for WebGPU [0, 1] clip-Z matrix (column-major).
+ * Planes are normalized so `dot(plane.xyz, p) + plane.w >= 0` is inside the frustum.
+ */
+export function extractFrustumPlanesWebGPU(vp: Float32Array): Vec4[] {
+  const r0: Vec4 = [vp[0], vp[4], vp[8], vp[12]];
+  const r1: Vec4 = [vp[1], vp[5], vp[9], vp[13]];
+  const r2: Vec4 = [vp[2], vp[6], vp[10], vp[14]];
+  const r3: Vec4 = [vp[3], vp[7], vp[11], vp[15]];
+
+  const normPlane = (p: Vec4): Vec4 => {
+    const l = Math.hypot(p[0], p[1], p[2]) || 1;
+    return [p[0] / l, p[1] / l, p[2] / l, p[3] / l];
+  };
+
+  return [
+    normPlane([r3[0] + r0[0], r3[1] + r0[1], r3[2] + r0[2], r3[3] + r0[3]]), // Left
+    normPlane([r3[0] - r0[0], r3[1] - r0[1], r3[2] - r0[2], r3[3] - r0[3]]), // Right
+    normPlane([r3[0] + r1[0], r3[1] + r1[1], r3[2] + r1[2], r3[3] + r1[3]]), // Bottom
+    normPlane([r3[0] - r1[0], r3[1] - r1[1], r3[2] - r1[2], r3[3] - r1[3]]), // Top
+    normPlane([r2[0], r2[1], r2[2], r2[3]]),                                 // Near (z >= 0)
+    normPlane([r3[0] - r2[0], r3[1] - r2[1], r3[2] - r2[2], r3[3] - r2[3]]), // Far (z <= w)
+  ];
+}
+
 export function mat4Ortho(
   left: number,
   right: number,

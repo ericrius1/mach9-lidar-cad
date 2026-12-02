@@ -1,509 +1,1152 @@
+/**
+ * Pure WebGPU 500M-Point Compute Rasterizer + Unified 2D Gaussian Surfel (EWA) + GPU CAD Query Engine
+ *
+ * Zero WebGL2 fallback, zero external engine dependencies — 100% raw WebGPU API + WGSL.
+ * Supports 4 hardware-optimized profiles:
+ *   - Lite (10M pts, 160 MB)
+ *   - MacBook Air M5 (50M pts, 800 MB)
+ *   - MacBook Pro M3 Max (150M pts, 2.4 GB)
+ *   - PC Ultra RTX 5090 (500M pts, 8.0 GB sharded VRAM, 61,035 spatial batches)
+ */
 import {
-  type AABB,
   type ConstructionPlane,
   type Vec3,
+  extractFrustumPlanesWebGPU,
+  mat4Invert,
+  mat4LookAt,
+  mat4Multiply,
+  mat4OrthoWebGPU,
+  mat4PerspectiveWebGPU,
+  sub3,
   add3,
-  extractFrustumPlanes,
   scale3,
 } from './math';
-import { type PointCloudData, selectVisibleLODChunks } from './octree';
-import { type CadCamera } from './camera';
+import type { CadCamera } from './camera';
 import { type CadDocument, CAD_LAYER_COLORS } from './cadTools';
+import {
+  BATCH_SIZE,
+  BYTES_PER_POINT,
+  HARDWARE_PROFILES,
+  type DetectedGpuInfo,
+  type HardwareProfileId,
+  detectHardwareProfile,
+  probeVramAllocation,
+} from './profiles';
 import {
   type ColorMode,
   type FrameTelemetry,
-  type IPointCloudRenderer,
+  type GpuPointSample,
   type PickHit,
   type RenderConfig,
 } from './rendererTypes';
 import {
-  WGSL_CLEAR_BUFFERS,
-  WGSL_COMPUTE_COLOR_ID,
-  WGSL_COMPUTE_DEPTH,
-  WGSL_GENERATE_SOMA,
-  WGSL_OVERLAY,
-  WGSL_RESOLVE_EDL,
+  BATCH_HEADER_STRIDE_U32,
+  type CompiledSceneBatches,
+  compileSceneBatches,
+} from './sceneSpec';
+import {
+  CAD_OVERLAY_WGSL,
+  CULL_WGSL,
+  GENERATE_WGSL,
+  QUERY_WGSL,
+  RASTER_DEPTH_WGSL,
+  RASTER_ID_WGSL,
+  RESOLVE_WGSL,
+  SPLAT_BUILD_WGSL,
+  SPLAT_RENDER_WGSL,
+  SPLAT_RESOLVE_WGSL,
 } from './webgpuShaders';
 
-const COLOR_MODE_UINT: Record<ColorMode, number> = {
-  rgb: 0,
-  elevation: 1,
-  intensity: 2,
-  classification: 3,
-  'plane-deviation': 4,
+const FRAME_UNIFORM_BYTES = 384; // 24 x vec4 (exact match to FrameUniforms WGSL struct)
+const PIXEL_HIT_BYTES = 32;
+const SURFEL_BYTES = 32;
+const MAX_QUERY_OUT = 4096;
+const QUERY_OUT_BYTES = 32;
+
+const COLOR_MODE_MAP: Record<ColorMode, number> = {
+  solarpunk: 0,
+  rgb: 1,
+  'plane-deviation': 2,
+  elevation: 3,
+  intensity: 4,
+  classification: 5,
 };
 
-const MAX_WG_X = 65535;
-const WG_SIZE = 256;
-const MAX_BATCH_PTS = MAX_WG_X * WG_SIZE; // 16,776,960 points per dispatch
-const MAX_BATCH_SLOTS = 256;
-const BATCH_SLOT_STRIDE = 256; // WebGPU minUniformBufferOffsetAlignment
-
-function hexToRgba(hex: string, alpha = 1): [number, number, number, number] {
-  const h = hex.replace('#', '');
-  const n = parseInt(h, 16);
-  return [((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255, alpha];
+interface ShardGpuResources {
+  shardIndex: number;
+  firstBatch: number;
+  batchCount: number;
+  pointCount: number;
+  phiBuf: GPUBuffer;
+  ploBuf: GPUBuffer;
+  attrBuf: GPUBuffer;
+  normBuf: GPUBuffer;
+  visListBuf: GPUBuffer;
+  indirectArgsBuf: GPUBuffer;
+  shardRangeUniform: GPUBuffer;
+  cullBindGroup: GPUBindGroup;
+  rasterDepthBindGroup: GPUBindGroup | null;
+  rasterIdBindGroup: GPUBindGroup | null;
+  splatBuildBindGroup: GPUBindGroup | null;
 }
 
-export async function isWebGpuSupported(): Promise<{ supported: boolean; reason?: string }> {
-  if (typeof navigator === 'undefined' || !navigator.gpu) {
-    return { supported: false, reason: 'navigator.gpu is unavailable in this browser' };
-  }
-  try {
-    const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
-    if (!adapter) return { supported: false, reason: 'No WebGPU hardware adapter found' };
-    return { supported: true };
-  } catch (err) {
-    return { supported: false, reason: err instanceof Error ? err.message : String(err) };
+function hexToRgba(hex: string, a = 1): [number, number, number, number] {
+  const clean = hex.replace('#', '');
+  const n = parseInt(clean, 16);
+  return [((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255, a];
+}
+
+export class WebGpuUnavailableError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'WebGpuUnavailableError';
   }
 }
 
-/**
- * Pure WebGPU Compute-Shader Software Point-Cloud Rasterizer (Schütz et al. 2021/2022):
- * - Eliminates hardware 2x2 quad overshading on 1-pixel LiDAR points
- * - Compact 16-byte/point coalesced vec4<u32> storage buffer (up to 50M points in VRAM)
- * - GPU procedural generator dispatches 10M–50M SoMa LiDAR points directly into VRAM in <40 ms
- * - Zero-pass 32-bit GPU picking via tiny 17x17 storage readback from the visibility buffer
- */
-export class WebGpuPointCloudRenderer implements IPointCloudRenderer {
-  readonly backend = 'webgpu' as const;
-  readonly maxSupportedPoints: number;
-  readonly adapterName: string;
+export class PureWebGpuRenderer {
+  readonly canvas: HTMLCanvasElement;
+  readonly adapter: GPUAdapter;
+  readonly device: GPUDevice;
+  readonly context: GPUCanvasContext;
+  readonly format: GPUTextureFormat;
+  readonly gpuInfo: DetectedGpuInfo;
 
-  private device: GPUDevice;
-  private context: GPUCanvasContext;
-
-  private clearPipeline: GPUComputePipeline;
-  private depthPipeline: GPUComputePipeline;
-  private colorPipeline: GPUComputePipeline;
+  // Pipelines
   private genPipeline: GPUComputePipeline;
+  private cullPipeline: GPUComputePipeline;
+  private rasterDepthPipeline: GPUComputePipeline;
+  private rasterIdPipeline: GPUComputePipeline;
   private resolvePipeline: GPURenderPipeline;
-  private overlayLinePipeline: GPURenderPipeline;
-  private overlayPointPipeline: GPURenderPipeline;
+  private splatBuildPipeline: GPUComputePipeline;
+  private splatRenderBgl: GPUBindGroupLayout;
+  private splatDepthPipeline: GPURenderPipeline;
+  private splatAccumPipeline: GPURenderPipeline;
+  private splatResolvePipeline: GPURenderPipeline;
+  private queryPipeline: GPUComputePipeline;
+  private overlayPipeline: GPURenderPipeline;
 
-  private depthBgl: GPUBindGroupLayout;
-  private colorBgl: GPUBindGroupLayout;
-  private clearBgl: GPUBindGroupLayout;
-  private resolveBgl: GPUBindGroupLayout;
-  private genBgl: GPUBindGroupLayout;
-  private overlayBgl: GPUBindGroupLayout;
+  // Frame & shared GPU buffers
+  private frameUniformBuf: GPUBuffer;
+  private frameUniformCpu = new ArrayBuffer(FRAME_UNIFORM_BYTES);
+  private frameF32 = new Float32Array(this.frameUniformCpu);
+  private frameU32 = new Uint32Array(this.frameUniformCpu);
 
-  private uniformBuf: GPUBuffer;
-  private batchBuf: GPUBuffer;
-  private overlayBuf: GPUBuffer;
-  private overlayBufCapacity = 0;
+  private cullCountersBuf: GPUBuffer;
+  private countersReadBuf: GPUBuffer;
+  private countersPending = false;
 
-  private pointsBuf: GPUBuffer | null = null;
-  private pointsCount = 0;
-  private gpuGenerated = false;
-  private gpuBounds: AABB = { min: [-46, -27, -1.0], max: [46, 27, 17.5] };
+  private batchHeaderBuf: GPUBuffer | null = null;
+  private primTableBuf: GPUBuffer | null = null;
+  private shards: ShardGpuResources[] = [];
+  private compiledScene: CompiledSceneBatches | null = null;
 
+  // Screen-dependent buffers & textures
+  private width = 1;
+  private height = 1;
   private depthBuf: GPUBuffer | null = null;
-  private colorBuf: GPUBuffer | null = null;
-  private pickIdBuf: GPUBuffer | null = null;
-  private fbWidth = 0;
-  private fbHeight = 0;
+  private winGbuf: GPUBuffer | null = null;
+  private depthTex: GPUTexture | null = null;
+  private splatAccumTex: GPUTexture | null = null;
+  private resolveBindGroup: GPUBindGroup | null = null;
+  private splatResolveBindGroup: GPUBindGroup | null = null;
 
-  // Bind groups rebuilt when framebuffer or point buffer changes
-  private clearBg: GPUBindGroup | null = null;
-  private depthBg: GPUBindGroup | null = null;
-  private colorBg: GPUBindGroup | null = null;
-  private resolveBg: GPUBindGroup | null = null;
-  private overlayBg: GPUBindGroup;
+  // 2D Gaussian Surfel buffers
+  private surfelBuf: GPUBuffer | null = null;
+  private surfelCapacity = 0;
+  private splatIndirectBuf: GPUBuffer;
+  private splatParamsBuf: GPUBuffer;
+  private splatRenderBindGroup: GPUBindGroup | null = null;
 
-  // Reusable staging buffers for zero-pass 17x17 GPU picking
-  private pickWindowStaging: GPUBuffer;
-  private pickPointStaging: GPUBuffer;
-  private pickInFlight = false;
+  // GPU PointQuery buffers (Radius / Cross-Section Slab)
+  private queryParamsBuf: GPUBuffer;
+  private queryCandBuf: GPUBuffer;
+  private queryOutBuf: GPUBuffer;
+  private queryCountBuf: GPUBuffer;
+  private queryReadBuf: GPUBuffer;
+  private queryCountReadBuf: GPUBuffer;
+  private queryBusy = false;
 
-  private cloud: PointCloudData | null = null;
-  private lastChunks: ReturnType<typeof selectVisibleLODChunks>['chunks'] = [];
-  private lastDrawStats = { visibleNodes: 0, culledNodes: 0, totalDrawn: 0 };
+  // Picking staging buffer (9x9 pixel patch = 81 * 32B = 2,592 bytes)
+  private pickReadBuf: GPUBuffer;
+  private pickBusy = false;
 
-  private fpsFrames = 0;
-  private fpsLastTime = performance.now();
-  private currentFps = 60;
-  private lastFrameMs = 1.5;
-  private lastPickMs = 0.25;
-  private disposed = false;
+  // CAD overlay dynamic vertex buffer
+  private overlayVertBuf: GPUBuffer;
+  private overlayCapFloats = 16384 * 7;
+  private overlayBindGroup: GPUBindGroup;
+
+  // Timestamp query support (optional)
+  private hasTimestamps: boolean;
+  private tsQuerySet: GPUQuerySet | null = null;
+  private tsResolveBuf: GPUBuffer | null = null;
+  private tsReadBuf: GPUBuffer | null = null;
+  private tsPending = false;
+
+  // Live state & telemetry
+  private activeProfileId: HardwareProfileId;
+  private activeProfileLabel = '';
+  private totalPoints = 0;
+  private totalBatches = 0;
+  private vramMb = 0;
+  private genMs = 0;
+  private isGenerating = false;
+  private genProgress = 0;
+  private genEpoch = 0;
+  private customCloudLabel: string | null = null;
+
+  private lastFrameNow = performance.now();
+  private smoothFps = 60;
+  private smoothFrameMs = 16.6;
+  private lastGpuPassMs = -1;
+  private lastPickMs = 0;
+  private lastVisibleBatches = 0;
+  private lastDrawnPoints = 0;
+  private lastFarBatches = 0;
+  private lastNearBatches = 0;
+  private lastSurfelCount = 0;
+  private frameCounter = 0;
+  private startTime = performance.now();
 
   private constructor(
-    readonly canvas: HTMLCanvasElement,
+    canvas: HTMLCanvasElement,
+    adapter: GPUAdapter,
     device: GPUDevice,
-    context: GPUCanvasContext,
-    format: GPUTextureFormat,
-    maxSupportedPoints: number,
-    adapterName: string,
+    gpuInfo: DetectedGpuInfo,
   ) {
+    this.canvas = canvas;
+    this.adapter = adapter;
     this.device = device;
-    this.context = context;
-    this.maxSupportedPoints = maxSupportedPoints;
-    this.adapterName = adapterName;
+    this.gpuInfo = gpuInfo;
+    this.activeProfileId = gpuInfo.recommendedProfile;
 
-    // Uniform buffer: 3 mat4 (192B) + 8 vec4 (128B) + 1 vec4<u32> (16B) = 336B -> align to 384B
-    this.uniformBuf = device.createBuffer({
-      label: 'mach9.frameUniforms',
-      size: 384,
-      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-    });
+    const ctx = canvas.getContext('webgpu');
+    if (!ctx) throw new WebGpuUnavailableError('Failed to acquire WebGPU canvas context.');
+    this.context = ctx;
+    this.format = navigator.gpu.getPreferredCanvasFormat();
+    ctx.configure({ device, format: this.format, alphaMode: 'opaque' });
 
-    this.batchBuf = device.createBuffer({
-      label: 'mach9.batchUniforms',
-      size: MAX_BATCH_SLOTS * BATCH_SLOT_STRIDE,
-      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-    });
+    this.hasTimestamps = device.features.has('timestamp-query');
+    if (this.hasTimestamps) {
+      this.tsQuerySet = device.createQuerySet({ type: 'timestamp', count: 2 });
+      this.tsResolveBuf = device.createBuffer({
+        size: 16,
+        usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC,
+      });
+      this.tsReadBuf = device.createBuffer({
+        size: 16,
+        usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+      });
+    }
 
-    this.overlayBufCapacity = 65536 * 28;
-    this.overlayBuf = device.createBuffer({
-      label: 'mach9.overlayVerts',
-      size: this.overlayBufCapacity,
-      usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
-    });
-
-    // 17 rows x 17 cols x 4 bytes = 1,156 bytes (aligned to 17 rows x 256B or tight 17*68=1156B)
-    this.pickWindowStaging = device.createBuffer({
-      label: 'mach9.pickWindowStaging',
-      size: 17 * 17 * 4,
-      usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
-    });
-    this.pickPointStaging = device.createBuffer({
-      label: 'mach9.pickPointStaging',
-      size: 16,
-      usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
-    });
-
-    // Bind group layouts
-    this.clearBgl = device.createBindGroupLayout({
-      entries: [
-        { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
-        { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
-        { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
-        { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
-      ],
-    });
-
-    this.depthBgl = device.createBindGroupLayout({
-      entries: [
-        { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
-        { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
-        { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
-        { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform', hasDynamicOffset: true } },
-      ],
-    });
-
-    this.colorBgl = device.createBindGroupLayout({
-      entries: [
-        { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
-        { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
-        { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
-        { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
-        { binding: 4, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
-        { binding: 5, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform', hasDynamicOffset: true } },
-      ],
-    });
-
-    this.genBgl = device.createBindGroupLayout({
-      entries: [
-        { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform', hasDynamicOffset: true } },
-        { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
-      ],
-    });
-
-    this.resolveBgl = device.createBindGroupLayout({
-      entries: [
-        { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
-        { binding: 1, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
-        { binding: 2, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
-      ],
-    });
-
-    this.overlayBgl = device.createBindGroupLayout({
-      entries: [
-        { binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: 'uniform' } },
-      ],
-    });
-
-    this.overlayBg = device.createBindGroup({
-      layout: this.overlayBgl,
-      entries: [{ binding: 0, resource: { buffer: this.uniformBuf } }],
-    });
-
-    // Compile WGSL compute & render pipelines
-    this.clearPipeline = device.createComputePipeline({
-      layout: device.createPipelineLayout({ bindGroupLayouts: [this.clearBgl] }),
-      compute: { module: device.createShaderModule({ code: WGSL_CLEAR_BUFFERS }), entryPoint: 'cs_clear' },
-    });
-
-    this.depthPipeline = device.createComputePipeline({
-      layout: device.createPipelineLayout({ bindGroupLayouts: [this.depthBgl] }),
-      compute: { module: device.createShaderModule({ code: WGSL_COMPUTE_DEPTH }), entryPoint: 'cs_depth' },
-    });
-
-    this.colorPipeline = device.createComputePipeline({
-      layout: device.createPipelineLayout({ bindGroupLayouts: [this.colorBgl] }),
-      compute: { module: device.createShaderModule({ code: WGSL_COMPUTE_COLOR_ID }), entryPoint: 'cs_color' },
-    });
+    // Compile all WGSL modules & pipelines up front
+    const genMod = device.createShaderModule({ label: 'generate', code: GENERATE_WGSL });
+    const cullMod = device.createShaderModule({ label: 'cull', code: CULL_WGSL });
+    const rdMod = device.createShaderModule({ label: 'rasterDepth', code: RASTER_DEPTH_WGSL });
+    const riMod = device.createShaderModule({ label: 'rasterId', code: RASTER_ID_WGSL });
+    const resMod = device.createShaderModule({ label: 'resolve', code: RESOLVE_WGSL });
+    const sbMod = device.createShaderModule({ label: 'splatBuild', code: SPLAT_BUILD_WGSL });
+    const srMod = device.createShaderModule({ label: 'splatRender', code: SPLAT_RENDER_WGSL });
+    const sresMod = device.createShaderModule({ label: 'splatResolve', code: SPLAT_RESOLVE_WGSL });
+    const qMod = device.createShaderModule({ label: 'query', code: QUERY_WGSL });
+    const ovMod = device.createShaderModule({ label: 'overlay', code: CAD_OVERLAY_WGSL });
 
     this.genPipeline = device.createComputePipeline({
-      layout: device.createPipelineLayout({ bindGroupLayouts: [this.genBgl] }),
-      compute: { module: device.createShaderModule({ code: WGSL_GENERATE_SOMA }), entryPoint: 'cs_generate' },
+      label: 'gen.pipe',
+      layout: 'auto',
+      compute: { module: genMod, entryPoint: 'generateBatches' },
     });
-
-    const resolveMod = device.createShaderModule({ code: WGSL_RESOLVE_EDL });
+    this.cullPipeline = device.createComputePipeline({
+      label: 'cull.pipe',
+      layout: 'auto',
+      compute: { module: cullMod, entryPoint: 'cullBatches' },
+    });
+    this.rasterDepthPipeline = device.createComputePipeline({
+      label: 'rasterDepth.pipe',
+      layout: 'auto',
+      compute: { module: rdMod, entryPoint: 'rasterDepth' },
+    });
+    this.rasterIdPipeline = device.createComputePipeline({
+      label: 'rasterId.pipe',
+      layout: 'auto',
+      compute: { module: riMod, entryPoint: 'rasterId' },
+    });
     this.resolvePipeline = device.createRenderPipeline({
-      layout: device.createPipelineLayout({ bindGroupLayouts: [this.resolveBgl] }),
-      vertex: { module: resolveMod, entryPoint: 'vs_main' },
-      fragment: { module: resolveMod, entryPoint: 'fs_main', targets: [{ format }] },
+      label: 'resolve.pipe',
+      layout: 'auto',
+      vertex: { module: resMod, entryPoint: 'vsMain' },
+      fragment: {
+        module: resMod,
+        entryPoint: 'fsMain',
+        targets: [{ format: this.format }],
+      },
+      depthStencil: {
+        format: 'depth32float',
+        depthWriteEnabled: true,
+        depthCompare: 'always',
+      },
       primitive: { topology: 'triangle-list' },
     });
 
-    const overlayMod = device.createShaderModule({ code: WGSL_OVERLAY });
-    const overlayLayout = device.createPipelineLayout({ bindGroupLayouts: [this.overlayBgl] });
-    const overlayBuffers: GPUVertexBufferLayout[] = [{
-      arrayStride: 28,
-      attributes: [
-        { shaderLocation: 0, offset: 0, format: 'float32x3' },
-        { shaderLocation: 1, offset: 12, format: 'float32x4' },
+    this.splatBuildPipeline = device.createComputePipeline({
+      label: 'splatBuild.pipe',
+      layout: 'auto',
+      compute: { module: sbMod, entryPoint: 'buildSurfels' },
+    });
+    this.splatRenderBgl = device.createBindGroupLayout({
+      label: 'splatRender.bgl',
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
+        { binding: 1, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
       ],
-    }];
-    const blendState: GPUBlendState = {
-      color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha', operation: 'add' },
-      alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' },
-    };
+    });
+    const splatRenderLayout = device.createPipelineLayout({
+      label: 'splatRender.layout',
+      bindGroupLayouts: [this.splatRenderBgl],
+    });
+    this.splatDepthPipeline = device.createRenderPipeline({
+      label: 'splatDepth.pipe',
+      layout: splatRenderLayout,
+      vertex: { module: srMod, entryPoint: 'vsSplatDepth' },
+      fragment: { module: srMod, entryPoint: 'fsSplatDepth', targets: [] },
+      depthStencil: {
+        format: 'depth32float',
+        depthWriteEnabled: true,
+        depthCompare: 'less',
+      },
+      primitive: { topology: 'triangle-list', cullMode: 'none' },
+    });
+    this.splatAccumPipeline = device.createRenderPipeline({
+      label: 'splatAccum.pipe',
+      layout: splatRenderLayout,
+      vertex: { module: srMod, entryPoint: 'vsSplatAccum' },
+      fragment: {
+        module: srMod,
+        entryPoint: 'fsSplatAccum',
+        targets: [
+          {
+            format: 'rgba16float',
+            blend: {
+              color: { srcFactor: 'one', dstFactor: 'one', operation: 'add' },
+              alpha: { srcFactor: 'one', dstFactor: 'one', operation: 'add' },
+            },
+          },
+        ],
+      },
+      depthStencil: {
+        format: 'depth32float',
+        depthWriteEnabled: false,
+        depthCompare: 'less-equal',
+      },
+      primitive: { topology: 'triangle-list', cullMode: 'none' },
+    });
+    this.splatResolvePipeline = device.createRenderPipeline({
+      label: 'splatResolve.pipe',
+      layout: 'auto',
+      vertex: { module: sresMod, entryPoint: 'vsMain' },
+      fragment: {
+        module: sresMod,
+        entryPoint: 'fsMain',
+        targets: [{ format: this.format }],
+      },
+      primitive: { topology: 'triangle-list' },
+    });
 
-    this.overlayLinePipeline = device.createRenderPipeline({
-      layout: overlayLayout,
-      vertex: { module: overlayMod, entryPoint: 'vs_overlay', buffers: overlayBuffers },
-      fragment: { module: overlayMod, entryPoint: 'fs_overlay', targets: [{ format, blend: blendState }] },
+    this.queryPipeline = device.createComputePipeline({
+      label: 'query.pipe',
+      layout: 'auto',
+      compute: { module: qMod, entryPoint: 'queryPoints' },
+    });
+
+    this.overlayPipeline = device.createRenderPipeline({
+      label: 'cadOverlay.pipe',
+      layout: 'auto',
+      vertex: {
+        module: ovMod,
+        entryPoint: 'vsOverlay',
+        buffers: [
+          {
+            arrayStride: 7 * 4,
+            attributes: [
+              { shaderLocation: 0, offset: 0, format: 'float32x3' },
+              { shaderLocation: 1, offset: 12, format: 'float32x4' },
+            ],
+          },
+        ],
+      },
+      fragment: {
+        module: ovMod,
+        entryPoint: 'fsOverlay',
+        targets: [
+          {
+            format: this.format,
+            blend: {
+              color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+              alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+            },
+          },
+        ],
+      },
+      depthStencil: {
+        format: 'depth32float',
+        depthWriteEnabled: false,
+        depthCompare: 'less-equal',
+      },
       primitive: { topology: 'line-list' },
     });
 
-    this.overlayPointPipeline = device.createRenderPipeline({
-      layout: overlayLayout,
-      vertex: { module: overlayMod, entryPoint: 'vs_overlay', buffers: overlayBuffers },
-      fragment: { module: overlayMod, entryPoint: 'fs_overlay', targets: [{ format, blend: blendState }] },
-      primitive: { topology: 'point-list' },
+    // Core shared buffers
+    this.frameUniformBuf = device.createBuffer({
+      label: 'frameUniforms',
+      size: FRAME_UNIFORM_BYTES,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+    this.cullCountersBuf = device.createBuffer({
+      label: 'cullCounters',
+      size: 16,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
+    });
+    this.countersReadBuf = device.createBuffer({
+      label: 'countersRead',
+      size: 32, // 16B cull counters + 16B splat indirect
+      usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+    });
+
+    this.splatIndirectBuf = device.createBuffer({
+      label: 'splatIndirect',
+      size: 16, // DrawIndirectArgs: vertexCount(6), instanceCount(atomic), firstVertex(0), firstInstance(0)
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
+    });
+    this.splatParamsBuf = device.createBuffer({
+      label: 'splatParams',
+      size: 16,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+
+    this.queryParamsBuf = device.createBuffer({
+      label: 'queryParams',
+      size: 32,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+    this.queryCandBuf = device.createBuffer({
+      label: 'queryCand',
+      size: 4096 * 4,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    });
+    this.queryOutBuf = device.createBuffer({
+      label: 'queryOut',
+      size: MAX_QUERY_OUT * QUERY_OUT_BYTES,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
+    });
+    this.queryCountBuf = device.createBuffer({
+      label: 'queryCount',
+      size: 16,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
+    });
+    this.queryReadBuf = device.createBuffer({
+      label: 'queryRead',
+      size: MAX_QUERY_OUT * QUERY_OUT_BYTES,
+      usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+    });
+    this.queryCountReadBuf = device.createBuffer({
+      label: 'queryCountRead',
+      size: 16,
+      usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+    });
+
+    this.pickReadBuf = device.createBuffer({
+      label: 'pickRead',
+      size: 9 * 9 * PIXEL_HIT_BYTES,
+      usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+    });
+
+    this.overlayVertBuf = device.createBuffer({
+      label: 'cadOverlayVerts',
+      size: this.overlayCapFloats * 4,
+      usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
+    });
+    this.overlayBindGroup = device.createBindGroup({
+      layout: this.overlayPipeline.getBindGroupLayout(0),
+      entries: [{ binding: 0, resource: { buffer: this.frameUniformBuf } }],
     });
   }
 
-  static async create(canvas: HTMLCanvasElement): Promise<WebGpuPointCloudRenderer> {
-    if (!navigator.gpu) {
-      throw new Error('WebGPU is not supported in this browser.');
+  static async create(canvas: HTMLCanvasElement): Promise<PureWebGpuRenderer> {
+    if (typeof navigator === 'undefined' || !('gpu' in navigator) || !navigator.gpu) {
+      throw new WebGpuUnavailableError('WebGPU is not available in this browser. Open in Chrome 113+, Edge, or Safari 18+.');
     }
     const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
     if (!adapter) {
-      throw new Error('No WebGPU GPU adapter available.');
+      throw new WebGpuUnavailableError('No high-performance WebGPU adapter found.');
     }
-
-    // Request up to 900 MB single storage buffer binding so we can run 50M points (800 MB) cleanly!
-    const targetBytes = 900 * 1024 * 1024;
-    const maxStorage = Math.min(adapter.limits.maxStorageBufferBindingSize, targetBytes);
-    const maxBuffer = Math.min(adapter.limits.maxBufferSize, targetBytes);
-
-    const device = await adapter.requestDevice({
-      requiredLimits: {
-        maxStorageBufferBindingSize: maxStorage,
-        maxBufferSize: maxBuffer,
-      },
-    });
-
-    const context = canvas.getContext('webgpu');
-    if (!context) {
-      device.destroy();
-      throw new Error('Failed to acquire WebGPU canvas context.');
+    const gpuInfo = detectHardwareProfile(adapter);
+    const requiredFeatures: GPUFeatureName[] = [];
+    if (adapter.features.has('timestamp-query')) {
+      requiredFeatures.push('timestamp-query');
     }
-
-    const format = navigator.gpu.getPreferredCanvasFormat();
-    context.configure({ device, format, alphaMode: 'opaque' });
-
-    const maxPtsByVram = Math.floor(Math.min(maxStorage, maxBuffer) / 16);
-    const maxSupportedPoints = Math.min(50_000_000, Math.max(2_500_000, maxPtsByVram));
-
-    const info = (adapter as any).info;
-    const adapterName = info?.description || info?.architecture || info?.vendor || 'WebGPU Compute';
-
-    return new WebGpuPointCloudRenderer(canvas, device, context, format, maxSupportedPoints, adapterName);
+    const requiredLimits: Record<string, number> = {
+      maxStorageBufferBindingSize: adapter.limits.maxStorageBufferBindingSize,
+      maxBufferSize: adapter.limits.maxBufferSize,
+      maxComputeWorkgroupsPerDimension: adapter.limits.maxComputeWorkgroupsPerDimension,
+      maxStorageBuffersPerShaderStage: Math.max(8, adapter.limits.maxStorageBuffersPerShaderStage),
+    };
+    const device = await adapter.requestDevice({ requiredFeatures, requiredLimits });
+    return new PureWebGpuRenderer(canvas, adapter, device, gpuInfo);
   }
 
-  /** Upload a CPU spatial-octree point cloud into the compact 16-byte/pt vec4<u32> WebGPU buffer */
-  uploadPointCloud(cloud: PointCloudData): void {
-    this.cloud = cloud;
-    this.gpuGenerated = false;
-    const n = Math.min(cloud.count, this.maxSupportedPoints);
-    this.pointsCount = n;
+  getProfileId(): HardwareProfileId {
+    return this.activeProfileId;
+  }
 
-    if (this.pointsBuf) this.pointsBuf.destroy();
-    const byteSize = Math.max(16, n * 16);
-    this.pointsBuf = this.device.createBuffer({
-      label: 'mach9.pointsStorage',
-      size: byteSize,
-      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
-    });
-
-    // Pack in 500k-point chunks to keep peak JS temporary RAM tiny (~8 MB)
-    const CHUNK = 500_000;
-    const tmpU32 = new Uint32Array(CHUNK * 4);
-    const tmpF32 = new Float32Array(tmpU32.buffer);
-    const pos = cloud.positions;
-    const rgba = cloud.rgba;
-    const inten = cloud.intensity;
-
-    for (let start = 0; start < n; start += CHUNK) {
-      const len = Math.min(CHUNK, n - start);
-      for (let i = 0; i < len; i++) {
-        const src = start + i;
-        const p3 = src * 3;
-        const c4 = src * 4;
-        const o4 = i * 4;
-        tmpF32[o4] = pos[p3];
-        tmpF32[o4 + 1] = pos[p3 + 1];
-        tmpF32[o4 + 2] = pos[p3 + 2];
-
-        const r6 = (rgba[c4] * 63 + 127) / 255 | 0;
-        const g6 = (rgba[c4 + 1] * 63 + 127) / 255 | 0;
-        const b6 = (rgba[c4 + 2] * 63 + 127) / 255 | 0;
-        const cls5 = rgba[c4 + 3] & 31;
-        const i8 = inten[src] & 255;
-        tmpU32[o4 + 3] = r6 | (g6 << 6) | (b6 << 12) | (cls5 << 18) | (i8 << 23);
-      }
-      this.device.queue.writeBuffer(this.pointsBuf, start * 16, tmpU32.buffer, 0, len * 16);
-    }
-
-    this.rebuildBindGroups();
+  getSceneBounds(): { min: Vec3; max: Vec3 } {
+    return this.compiledScene?.sceneBounds ?? { min: [-96, -54, 0], max: [96, 86, 51] };
   }
 
   /**
-   * Generate 10M – 50M SoMa Corridor LiDAR points directly inside GPU VRAM via WGSL Compute!
-   * Runs in ~15–45 ms with zero JS ArrayBuffer allocation!
+   * Materializes the Solarpunk Marina Viaduct & Botanical Rotunda Plaza at the chosen hardware profile
+   * (10M / 50M / 150M / 500M genuine stored 20-bit points in sharded VRAM!).
    */
-  async generateGpuPointCloud(targetPoints: number): Promise<{ count: number; genMs: number; vramMb: number }> {
-    const t0 = performance.now();
-    const n = Math.min(Math.max(1_000_000, Math.floor(targetPoints)), this.maxSupportedPoints);
+  async loadProfile(
+    profileId: HardwareProfileId,
+    onProgress?: (fraction: number, statusText: string) => void,
+  ): Promise<{ totalPoints: number; genMs: number; vramMb: number; shardCount: number; actualProfileId: HardwareProfileId }> {
+    const epoch = ++this.genEpoch;
+    this.isGenerating = true;
+    this.genProgress = 0.02;
+    this.customCloudLabel = null;
 
-    if (this.pointsBuf) this.pointsBuf.destroy();
-    this.pointsCount = n;
-    this.gpuGenerated = true;
-    this.pointsBuf = this.device.createBuffer({
-      label: `mach9.gpuPoints.${n}`,
-      size: n * 16,
-      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
-    });
+    const prof = HARDWARE_PROFILES[profileId];
+    const maxStreamBytes = Math.min(
+      this.device.limits.maxStorageBufferBindingSize,
+      this.device.limits.maxBufferSize,
+      512 * 1024 * 1024, // 512 MiB per stream => 134.2M pts/shard (4 shards for 500M on 5090!)
+    );
+    const maxPointsPerShard = Math.max(BATCH_SIZE, Math.floor(maxStreamBytes / 4 / BATCH_SIZE) * BATCH_SIZE);
 
-    const genBg = this.device.createBindGroup({
-      layout: this.genBgl,
-      entries: [
-        { binding: 0, resource: { buffer: this.batchBuf, size: 16 } },
-        { binding: 1, resource: { buffer: this.pointsBuf } },
-      ],
-    });
-
-    const batchCpu = new Uint32Array(MAX_BATCH_SLOTS * (BATCH_SLOT_STRIDE / 4));
-    const batches: Array<{ slot: number; workgroups: number }> = [];
-    let offset = 0;
-    let slot = 0;
-    while (offset < n && slot < MAX_BATCH_SLOTS) {
-      const cnt = Math.min(MAX_BATCH_PTS, n - offset);
-      const u32Base = slot * (BATCH_SLOT_STRIDE / 4);
-      batchCpu[u32Base] = offset;
-      batchCpu[u32Base + 1] = cnt;
-      batchCpu[u32Base + 2] = n;
-      batchCpu[u32Base + 3] = 0;
-      batches.push({ slot, workgroups: Math.ceil(cnt / WG_SIZE) });
-      offset += cnt;
-      slot++;
-    }
-    this.device.queue.writeBuffer(this.batchBuf, 0, batchCpu.buffer, 0, slot * BATCH_SLOT_STRIDE);
-
-    const enc = this.device.createCommandEncoder({ label: 'mach9.genSomaGpu' });
-    const pass = enc.beginComputePass();
-    pass.setPipeline(this.genPipeline);
-    for (const b of batches) {
-      pass.setBindGroup(0, genBg, [b.slot * BATCH_SLOT_STRIDE]);
-      pass.dispatchWorkgroups(b.workgroups);
-    }
-    pass.end();
-    this.device.queue.submit([enc.finish()]);
+    // Free existing shards BEFORE probing / allocating so we never double-count peak VRAM!
+    this.destroyShards();
     await this.device.queue.onSubmittedWorkDone();
 
-    this.rebuildBindGroups();
-    const genMs = performance.now() - t0;
-    return { count: n, genMs, vramMb: Number(((n * 16) / (1024 * 1024)).toFixed(1)) };
-  }
+    // OOM-safe probe for large allocations (>= 1.5 GB) so lower GPUs gracefully step down
+    let targetPts = prof.targetPoints;
+    const neededBytes = targetPts * BYTES_PER_POINT;
+    if (neededBytes > 1.5 * 1024 * 1024 * 1024) {
+      onProgress?.(0.05, `Probing ${(neededBytes / 1e9).toFixed(1)} GB VRAM for ${prof.shortLabel}...`);
+      const fits = await probeVramAllocation(this.device, neededBytes, Math.min(maxStreamBytes, 512 * 1024 * 1024));
+      if (!fits) {
+        targetPts = prof.fallbackPoints;
+        const fitsFallback = await probeVramAllocation(
+          this.device,
+          targetPts * BYTES_PER_POINT,
+          Math.min(maxStreamBytes, 256 * 1024 * 1024),
+        );
+        if (!fitsFallback) {
+          targetPts = Math.min(targetPts, 50_000_000);
+        }
+      }
+    }
 
-  private ensureFramebuffers(width: number, height: number): void {
-    if (this.fbWidth === width && this.fbHeight === height && this.depthBuf) return;
-    this.fbWidth = width;
-    this.fbHeight = height;
+    if (epoch !== this.genEpoch) {
+      return { totalPoints: this.totalPoints, genMs: 0, vramMb: this.vramMb, shardCount: this.shards.length, actualProfileId: this.activeProfileId };
+    }
 
-    if (this.depthBuf) this.depthBuf.destroy();
-    if (this.colorBuf) this.colorBuf.destroy();
-    if (this.pickIdBuf) this.pickIdBuf.destroy();
+    const t0 = performance.now();
+    const compiled = compileSceneBatches(targetPts, maxPointsPerShard);
+    this.compiledScene = compiled;
+    this.activeProfileId = profileId;
+    this.activeProfileLabel = targetPts === prof.targetPoints
+      ? prof.shortLabel
+      : `${prof.shortLabel.split(' ')[0]} ${(compiled.totalPoints / 1e6).toFixed(0)}M`;
 
-    const pixelBytes = Math.max(4, width * height * 4);
-    this.depthBuf = this.device.createBuffer({
-      label: 'mach9.swDepthBuf',
-      size: pixelBytes,
-      usage: GPUBufferUsage.STORAGE,
+    // Upload batch headers (48B/batch) & primitive catalog (64B/prim)
+    this.batchHeaderBuf?.destroy();
+    this.primTableBuf?.destroy();
+    this.batchHeaderBuf = this.device.createBuffer({
+      label: 'batchHeaders',
+      size: compiled.batchHeaderBuffer.byteLength,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
     });
-    this.colorBuf = this.device.createBuffer({
-      label: 'mach9.swColorBuf',
-      size: pixelBytes,
-      usage: GPUBufferUsage.STORAGE,
+    this.device.queue.writeBuffer(this.batchHeaderBuf, 0, compiled.batchHeaderBuffer);
+
+    this.primTableBuf = this.device.createBuffer({
+      label: 'primTable',
+      size: compiled.primTableBuffer.byteLength,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
     });
-    this.pickIdBuf = this.device.createBuffer({
-      label: 'mach9.swPickIdBuf',
-      size: pixelBytes,
-      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
-    });
+    this.device.queue.writeBuffer(this.primTableBuf, 0, compiled.primTableBuffer);
 
-    this.rebuildBindGroups();
-  }
+    // Ensure surfel buffer fits active profile's surfel budget
+    this.ensureSurfelBuffer(prof.maxSurfels);
 
-  private rebuildBindGroups(): void {
-    if (!this.depthBuf || !this.colorBuf || !this.pickIdBuf) return;
-
-    this.clearBg = this.device.createBindGroup({
-      layout: this.clearBgl,
-      entries: [
-        { binding: 0, resource: { buffer: this.uniformBuf } },
-        { binding: 1, resource: { buffer: this.depthBuf } },
-        { binding: 2, resource: { buffer: this.colorBuf } },
-        { binding: 3, resource: { buffer: this.pickIdBuf } },
-      ],
+    // Allocate sharded 16 B/pt SoA buffers (Phi, Plo, A, N) & run one-time GPU generator!
+    const genParamsBuf = this.device.createBuffer({
+      label: 'genParams',
+      size: 16,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
 
-    this.resolveBg = this.device.createBindGroup({
-      layout: this.resolveBgl,
-      entries: [
-        { binding: 0, resource: { buffer: this.uniformBuf } },
-        { binding: 1, resource: { buffer: this.depthBuf } },
-        { binding: 2, resource: { buffer: this.colorBuf } },
-      ],
-    });
+    const newShards: ShardGpuResources[] = [];
+    let generatedBatches = 0;
+    const CHUNK_BATCHES = 2048; // ~16.7M pts per submit keeps browser silky responsive!
 
-    if (this.pointsBuf) {
-      this.depthBg = this.device.createBindGroup({
-        layout: this.depthBgl,
+    for (const range of compiled.shardBatchRanges) {
+      if (epoch !== this.genEpoch) break;
+
+      const streamBytes = range.pointCount * 4;
+      const phiBuf = this.device.createBuffer({
+        label: `shard${range.shardIndex}.phi`,
+        size: streamBytes,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+      });
+      const ploBuf = this.device.createBuffer({
+        label: `shard${range.shardIndex}.plo`,
+        size: streamBytes,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+      });
+      const attrBuf = this.device.createBuffer({
+        label: `shard${range.shardIndex}.attr`,
+        size: streamBytes,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+      });
+      const normBuf = this.device.createBuffer({
+        label: `shard${range.shardIndex}.norm`,
+        size: streamBytes,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+      });
+      const visListBuf = this.device.createBuffer({
+        label: `shard${range.shardIndex}.visList`,
+        size: Math.max(64, range.batchCount * 16),
+        usage: GPUBufferUsage.STORAGE,
+      });
+      const indirectArgsBuf = this.device.createBuffer({
+        label: `shard${range.shardIndex}.indirect`,
+        size: 16,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST,
+      });
+      const shardRangeUniform = this.device.createBuffer({
+        label: `shard${range.shardIndex}.range`,
+        size: 16,
+        usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+      });
+      this.device.queue.writeBuffer(
+        shardRangeUniform,
+        0,
+        new Uint32Array([range.firstBatch, range.batchCount, range.shardIndex, 0]),
+      );
+
+      const genBindGroup = this.device.createBindGroup({
+        layout: this.genPipeline.getBindGroupLayout(0),
         entries: [
-          { binding: 0, resource: { buffer: this.uniformBuf } },
-          { binding: 1, resource: { buffer: this.pointsBuf } },
-          { binding: 2, resource: { buffer: this.depthBuf } },
-          { binding: 3, resource: { buffer: this.batchBuf, size: 16 } },
+          { binding: 0, resource: { buffer: genParamsBuf } },
+          { binding: 1, resource: { buffer: this.batchHeaderBuf } },
+          { binding: 2, resource: { buffer: this.primTableBuf } },
+          { binding: 3, resource: { buffer: phiBuf } },
+          { binding: 4, resource: { buffer: ploBuf } },
+          { binding: 5, resource: { buffer: attrBuf } },
+          { binding: 6, resource: { buffer: normBuf } },
         ],
       });
 
-      this.colorBg = this.device.createBindGroup({
-        layout: this.colorBgl,
+      // Materialize points in chunks so progress updates smoothly!
+      for (let off = 0; off < range.batchCount; off += CHUNK_BATCHES) {
+        if (epoch !== this.genEpoch) break;
+        const chunkN = Math.min(CHUNK_BATCHES, range.batchCount - off);
+        this.device.queue.writeBuffer(
+          genParamsBuf,
+          0,
+          new Uint32Array([range.firstBatch + off, chunkN, compiled.batchCount, 0]),
+        );
+        const enc = this.device.createCommandEncoder();
+        const pass = enc.beginComputePass();
+        pass.setPipeline(this.genPipeline);
+        pass.setBindGroup(0, genBindGroup);
+        pass.dispatchWorkgroups(chunkN);
+        pass.end();
+        this.device.queue.submit([enc.finish()]);
+        await this.device.queue.onSubmittedWorkDone();
+
+        generatedBatches += chunkN;
+        this.genProgress = Math.min(0.99, generatedBatches / compiled.batchCount);
+        onProgress?.(
+          this.genProgress,
+          `Materializing ${(generatedBatches * BATCH_SIZE / 1e6).toFixed(1)}M / ${(compiled.totalPoints / 1e6).toFixed(0)}M points on GPU...`,
+        );
+      }
+
+      const cullBindGroup = this.device.createBindGroup({
+        layout: this.cullPipeline.getBindGroupLayout(0),
         entries: [
-          { binding: 0, resource: { buffer: this.uniformBuf } },
-          { binding: 1, resource: { buffer: this.pointsBuf } },
-          { binding: 2, resource: { buffer: this.depthBuf } },
-          { binding: 3, resource: { buffer: this.colorBuf } },
-          { binding: 4, resource: { buffer: this.pickIdBuf } },
-          { binding: 5, resource: { buffer: this.batchBuf, size: 16 } },
+          { binding: 0, resource: { buffer: this.frameUniformBuf } },
+          { binding: 1, resource: { buffer: shardRangeUniform } },
+          { binding: 2, resource: { buffer: this.batchHeaderBuf } },
+          { binding: 3, resource: { buffer: visListBuf } },
+          { binding: 4, resource: { buffer: indirectArgsBuf } },
+          { binding: 5, resource: { buffer: this.cullCountersBuf } },
+        ],
+      });
+
+      newShards.push({
+        shardIndex: range.shardIndex,
+        firstBatch: range.firstBatch,
+        batchCount: range.batchCount,
+        pointCount: range.pointCount,
+        phiBuf,
+        ploBuf,
+        attrBuf,
+        normBuf,
+        visListBuf,
+        indirectArgsBuf,
+        shardRangeUniform,
+        cullBindGroup,
+        rasterDepthBindGroup: null,
+        rasterIdBindGroup: null,
+        splatBuildBindGroup: null,
+      });
+    }
+
+    genParamsBuf.destroy();
+
+    if (epoch !== this.genEpoch) {
+      for (const s of newShards) {
+        s.phiBuf.destroy(); s.ploBuf.destroy(); s.attrBuf.destroy(); s.normBuf.destroy();
+        s.visListBuf.destroy(); s.indirectArgsBuf.destroy(); s.shardRangeUniform.destroy();
+      }
+      return { totalPoints: this.totalPoints, genMs: 0, vramMb: this.vramMb, shardCount: this.shards.length, actualProfileId: this.activeProfileId };
+    }
+
+    this.shards = newShards;
+    this.totalPoints = compiled.totalPoints;
+    this.totalBatches = compiled.batchCount;
+    this.vramMb = (compiled.totalPoints * BYTES_PER_POINT + compiled.batchHeaderBuffer.byteLength) / (1024 * 1024);
+    this.genMs = performance.now() - t0;
+    this.isGenerating = false;
+    this.genProgress = 1;
+    this.rebuildScreenDependentBindGroups();
+    onProgress?.(1, `${(this.totalPoints / 1e6).toFixed(1)}M points ready in ${this.genMs.toFixed(0)} ms`);
+
+    return {
+      totalPoints: this.totalPoints,
+      genMs: this.genMs,
+      vramMb: this.vramMb,
+      shardCount: this.shards.length,
+      actualProfileId: this.activeProfileId,
+    };
+  }
+
+  /**
+   * Imports a real user-dropped `.las` / `.ply` / `.xyz` point cloud directly into the exact same
+   * sharded 16 B/pt SoA batch storage format so every Pure WebGPU shader, EDL, 2DGS Surfel mode,
+   * and GPU CAD tool works seamlessly on external real LiDAR scans!
+   */
+  async uploadExternalPointCloud(
+    positions: Float32Array,
+    rgba: Uint8Array,
+    intensity: Uint8Array,
+    label: string,
+  ): Promise<{ totalPoints: number; vramMb: number }> {
+    const n = Math.floor(positions.length / 3);
+    if (n <= 0) return { totalPoints: 0, vramMb: 0 };
+
+    ++this.genEpoch;
+    this.isGenerating = true;
+    this.destroyShards();
+    await this.device.queue.onSubmittedWorkDone();
+
+    const batchCount = Math.ceil(n / BATCH_SIZE);
+    const batchHeaderBuffer = new ArrayBuffer(batchCount * BATCH_HEADER_STRIDE_U32 * 4);
+    const bhF32 = new Float32Array(batchHeaderBuffer);
+    const bhU32 = new Uint32Array(batchHeaderBuffer);
+
+    const cpuOrigins = new Float64Array(batchCount * 3);
+    const cpuExtents = new Float64Array(batchCount * 3);
+    const cpuShardIdx = new Uint16Array(batchCount);
+    const cpuStartInShard = new Uint32Array(batchCount);
+    const cpuCounts = new Uint16Array(batchCount);
+
+    const phiArr = new Uint32Array(n);
+    const ploArr = new Uint32Array(n);
+    const attrArr = new Uint32Array(n);
+    const normArr = new Uint32Array(n);
+
+    const sceneMin: Vec3 = [Infinity, Infinity, Infinity];
+    const sceneMax: Vec3 = [-Infinity, -Infinity, -Infinity];
+
+    for (let b = 0; b < batchCount; b++) {
+      const start = b * BATCH_SIZE;
+      const cnt = Math.min(BATCH_SIZE, n - start);
+      let minX = Infinity, minY = Infinity, minZ = Infinity;
+      let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+      for (let i = 0; i < cnt; i++) {
+        const p = (start + i) * 3;
+        const x = positions[p], y = positions[p + 1], z = positions[p + 2];
+        if (x < minX) minX = x; if (x > maxX) maxX = x;
+        if (y < minY) minY = y; if (y > maxY) maxY = y;
+        if (z < minZ) minZ = z; if (z > maxZ) maxZ = z;
+      }
+      if (minX < sceneMin[0]) sceneMin[0] = minX; if (maxX > sceneMax[0]) sceneMax[0] = maxX;
+      if (minY < sceneMin[1]) sceneMin[1] = minY; if (maxY > sceneMax[1]) sceneMax[1] = maxY;
+      if (minZ < sceneMin[2]) sceneMin[2] = minZ; if (maxZ > sceneMax[2]) sceneMax[2] = maxZ;
+
+      const ex = Math.max(0.05, maxX - minX);
+      const ey = Math.max(0.05, maxY - minY);
+      const ez = Math.max(0.05, maxZ - minZ);
+      const spacing = Math.sqrt(Math.max(0.5, ex * ey + ey * ez + ez * ex) / Math.max(1, cnt));
+
+      const off = b * BATCH_HEADER_STRIDE_U32;
+      bhF32[off + 0] = minX; bhF32[off + 1] = minY; bhF32[off + 2] = minZ; bhU32[off + 3] = start;
+      bhF32[off + 4] = ex;   bhF32[off + 5] = ey;   bhF32[off + 6] = ez;   bhU32[off + 7] = cnt;
+      bhF32[off + 8] = spacing; bhU32[off + 9] = 0; bhU32[off + 10] = 0; bhU32[off + 11] = 0;
+
+      cpuOrigins[b * 3] = minX; cpuOrigins[b * 3 + 1] = minY; cpuOrigins[b * 3 + 2] = minZ;
+      cpuExtents[b * 3] = ex;   cpuExtents[b * 3 + 1] = ey;   cpuExtents[b * 3 + 2] = ez;
+      cpuShardIdx[b] = 0; cpuStartInShard[b] = start; cpuCounts[b] = cnt;
+
+      for (let i = 0; i < cnt; i++) {
+        const idx = start + i;
+        const p = idx * 3;
+        const qx = Math.min(1048575, Math.max(0, Math.round(((positions[p] - minX) / ex) * 1048575)));
+        const qy = Math.min(1048575, Math.max(0, Math.round(((positions[p + 1] - minY) / ey) * 1048575)));
+        const qz = Math.min(1048575, Math.max(0, Math.round(((positions[p + 2] - minZ) / ez) * 1048575)));
+        phiArr[idx] = ((qx >> 10) & 1023) | (((qy >> 10) & 1023) << 10) | (((qz >> 10) & 1023) << 20);
+        ploArr[idx] = (qx & 1023) | ((qy & 1023) << 10) | ((qz & 1023) << 20);
+        const c4 = idx * 4;
+        attrArr[idx] = rgba[c4] | (rgba[c4 + 1] << 8) | (rgba[c4 + 2] << 16) | ((rgba[c4 + 3] || 1) << 24);
+        // Upward default octahedral normal (128, 128) + intensity
+        normArr[idx] = 128 | (128 << 8) | ((intensity[idx] ?? 180) << 16) | (2 << 24);
+      }
+    }
+
+    this.compiledScene = {
+      primitives: [],
+      batchCount,
+      totalPoints: n,
+      batchHeaderBuffer,
+      primTableBuffer: new ArrayBuffer(64),
+      cpuOrigins,
+      cpuExtents,
+      cpuShardIdx,
+      cpuStartInShard,
+      cpuCounts,
+      shardBatchRanges: [{ shardIndex: 0, firstBatch: 0, batchCount, pointCount: n }],
+      sceneBounds: { min: sceneMin, max: sceneMax },
+    };
+
+    this.batchHeaderBuf?.destroy();
+    this.batchHeaderBuf = this.device.createBuffer({
+      label: 'ext.batchHeaders',
+      size: batchHeaderBuffer.byteLength,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    });
+    this.device.queue.writeBuffer(this.batchHeaderBuf, 0, batchHeaderBuffer);
+
+    const bytes = Math.max(16, n * 4);
+    const phiBuf = this.device.createBuffer({ size: bytes, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+    const ploBuf = this.device.createBuffer({ size: bytes, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+    const attrBuf = this.device.createBuffer({ size: bytes, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+    const normBuf = this.device.createBuffer({ size: bytes, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+    this.device.queue.writeBuffer(phiBuf, 0, phiArr);
+    this.device.queue.writeBuffer(ploBuf, 0, ploArr);
+    this.device.queue.writeBuffer(attrBuf, 0, attrArr);
+    this.device.queue.writeBuffer(normBuf, 0, normArr);
+
+    const visListBuf = this.device.createBuffer({ size: Math.max(64, batchCount * 16), usage: GPUBufferUsage.STORAGE });
+    const indirectArgsBuf = this.device.createBuffer({
+      size: 16,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST,
+    });
+    const shardRangeUniform = this.device.createBuffer({
+      size: 16,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+    this.device.queue.writeBuffer(shardRangeUniform, 0, new Uint32Array([0, batchCount, 0, 0]));
+
+    const cullBindGroup = this.device.createBindGroup({
+      layout: this.cullPipeline.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: this.frameUniformBuf } },
+        { binding: 1, resource: { buffer: shardRangeUniform } },
+        { binding: 2, resource: { buffer: this.batchHeaderBuf } },
+        { binding: 3, resource: { buffer: visListBuf } },
+        { binding: 4, resource: { buffer: indirectArgsBuf } },
+        { binding: 5, resource: { buffer: this.cullCountersBuf } },
+      ],
+    });
+
+    this.ensureSurfelBuffer(Math.min(n, HARDWARE_PROFILES[this.activeProfileId].maxSurfels));
+    this.shards = [{
+      shardIndex: 0,
+      firstBatch: 0,
+      batchCount,
+      pointCount: n,
+      phiBuf, ploBuf, attrBuf, normBuf,
+      visListBuf, indirectArgsBuf, shardRangeUniform, cullBindGroup,
+      rasterDepthBindGroup: null,
+      rasterIdBindGroup: null,
+      splatBuildBindGroup: null,
+    }];
+    this.totalPoints = n;
+    this.totalBatches = batchCount;
+    this.vramMb = (n * BYTES_PER_POINT) / (1024 * 1024);
+    this.customCloudLabel = label;
+    this.isGenerating = false;
+    this.genProgress = 1;
+    this.rebuildScreenDependentBindGroups();
+
+    return { totalPoints: n, vramMb: this.vramMb };
+  }
+
+  private destroyShards(): void {
+    for (const s of this.shards) {
+      s.phiBuf.destroy();
+      s.ploBuf.destroy();
+      s.attrBuf.destroy();
+      s.normBuf.destroy();
+      s.visListBuf.destroy();
+      s.indirectArgsBuf.destroy();
+      s.shardRangeUniform.destroy();
+    }
+    this.shards = [];
+  }
+
+  private ensureSurfelBuffer(capacity: number): void {
+    if (this.surfelBuf && this.surfelCapacity >= capacity) return;
+    this.surfelBuf?.destroy();
+    this.surfelCapacity = capacity;
+    this.surfelBuf = this.device.createBuffer({
+      label: 'surfels',
+      size: capacity * SURFEL_BYTES,
+      usage: GPUBufferUsage.STORAGE,
+    });
+    this.splatRenderBindGroup = this.device.createBindGroup({
+      layout: this.splatRenderBgl,
+      entries: [
+        { binding: 0, resource: { buffer: this.frameUniformBuf } },
+        { binding: 1, resource: { buffer: this.surfelBuf } },
+      ],
+    });
+  }
+
+  private ensureScreenResources(): void {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const w = Math.max(2, Math.floor((this.canvas.clientWidth || 1280) * dpr));
+    const h = Math.max(2, Math.floor((this.canvas.clientHeight || 720) * dpr));
+    if (w === this.width && h === this.height && this.depthBuf && this.winGbuf && this.depthTex) {
+      return;
+    }
+    this.width = w;
+    this.height = h;
+    this.canvas.width = w;
+    this.canvas.height = h;
+
+    this.depthBuf?.destroy();
+    this.winGbuf?.destroy();
+    this.depthTex?.destroy();
+    this.splatAccumTex?.destroy();
+
+    const pixCount = w * h;
+    this.depthBuf = this.device.createBuffer({
+      label: 'visDepthBuf',
+      size: pixCount * 4,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    });
+    this.winGbuf = this.device.createBuffer({
+      label: 'winGbuf',
+      size: pixCount * PIXEL_HIT_BYTES,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
+    });
+    this.depthTex = this.device.createTexture({
+      label: 'depthTex',
+      size: [w, h],
+      format: 'depth32float',
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+    });
+    this.splatAccumTex = this.device.createTexture({
+      label: 'splatAccumTex',
+      size: [w, h],
+      format: 'rgba16float',
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+    });
+
+    this.resolveBindGroup = this.device.createBindGroup({
+      layout: this.resolvePipeline.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: this.frameUniformBuf } },
+        { binding: 1, resource: { buffer: this.winGbuf } },
+      ],
+    });
+
+    this.splatResolveBindGroup = this.device.createBindGroup({
+      layout: this.splatResolvePipeline.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: this.frameUniformBuf } },
+        { binding: 1, resource: this.splatAccumTex.createView() },
+        { binding: 2, resource: this.depthTex.createView() },
+      ],
+    });
+
+    this.rebuildScreenDependentBindGroups();
+  }
+
+  private rebuildScreenDependentBindGroups(): void {
+    if (!this.depthBuf || !this.winGbuf || !this.batchHeaderBuf || !this.surfelBuf) return;
+    for (const s of this.shards) {
+      s.rasterDepthBindGroup = this.device.createBindGroup({
+        layout: this.rasterDepthPipeline.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: this.frameUniformBuf } },
+          { binding: 1, resource: { buffer: this.batchHeaderBuf } },
+          { binding: 2, resource: { buffer: s.visListBuf } },
+          { binding: 3, resource: { buffer: s.phiBuf } },
+          { binding: 4, resource: { buffer: s.ploBuf } },
+          { binding: 5, resource: { buffer: this.depthBuf } },
+        ],
+      });
+      s.rasterIdBindGroup = this.device.createBindGroup({
+        layout: this.rasterIdPipeline.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: this.frameUniformBuf } },
+          { binding: 1, resource: { buffer: this.batchHeaderBuf } },
+          { binding: 2, resource: { buffer: s.visListBuf } },
+          { binding: 3, resource: { buffer: s.phiBuf } },
+          { binding: 4, resource: { buffer: s.ploBuf } },
+          { binding: 5, resource: { buffer: s.attrBuf } },
+          { binding: 6, resource: { buffer: s.normBuf } },
+          { binding: 7, resource: { buffer: this.depthBuf } },
+          { binding: 8, resource: { buffer: this.winGbuf } },
+        ],
+      });
+      s.splatBuildBindGroup = this.device.createBindGroup({
+        layout: this.splatBuildPipeline.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: this.frameUniformBuf } },
+          { binding: 1, resource: { buffer: this.splatParamsBuf } },
+          { binding: 2, resource: { buffer: this.batchHeaderBuf } },
+          { binding: 3, resource: { buffer: s.visListBuf } },
+          { binding: 4, resource: { buffer: s.phiBuf } },
+          { binding: 5, resource: { buffer: s.ploBuf } },
+          { binding: 6, resource: { buffer: s.attrBuf } },
+          { binding: 7, resource: { buffer: s.normBuf } },
+          { binding: 8, resource: { buffer: this.surfelBuf } },
+          { binding: 9, resource: { buffer: this.splatIndirectBuf } },
         ],
       });
     }
+  }
+
+  private buildOverlayGeometry(
+    doc: CadDocument,
+    activeDraftPoints: Vec3[],
+    hoverSnapPos: Vec3 | null,
+    activePlane: ConstructionPlane | null,
+    config: RenderConfig,
+  ): number {
+    const verts: number[] = [];
+    const pushSeg = (a: Vec3, b: Vec3, col: [number, number, number, number]) => {
+      verts.push(a[0], a[1], a[2], col[0], col[1], col[2], col[3]);
+      verts.push(b[0], b[1], b[2], col[0], col[1], col[2], col[3]);
+    };
+
+    // Drafted 3D CAD polylines
+    for (const poly of doc.polylines) {
+      const col = hexToRgba(CAD_LAYER_COLORS[poly.layer] ?? '#38bdf8', 0.96);
+      for (let i = 0; i + 1 < poly.points.length; i++) {
+        pushSeg(poly.points[i], poly.points[i + 1], col);
+      }
+      if (poly.closed && poly.points.length > 2) {
+        pushSeg(poly.points[poly.points.length - 1], poly.points[0], col);
+      }
+    }
+
+    // In-progress draft rubberband
+    if (activeDraftPoints.length > 0) {
+      const col: [number, number, number, number] = [0.22, 0.96, 0.88, 1.0];
+      for (let i = 0; i + 1 < activeDraftPoints.length; i++) {
+        pushSeg(activeDraftPoints[i], activeDraftPoints[i + 1], col);
+      }
+      if (hoverSnapPos) {
+        pushSeg(activeDraftPoints[activeDraftPoints.length - 1], hoverSnapPos, [0.98, 0.85, 0.35, 0.92]);
+      }
+    }
+
+    // 3D Distance measurements
+    for (const d of doc.distances) {
+      pushSeg(d.a, d.b, [0.98, 0.84, 0.24, 1.0]);
+      // Vertical + horizontal rise/run guide
+      const elbow: Vec3 = [d.b[0], d.b[1], d.a[2]];
+      pushSeg(d.a, elbow, [0.98, 0.84, 0.24, 0.38]);
+      pushSeg(elbow, d.b, [0.25, 0.92, 0.98, 0.65]);
+    }
+
+    // Vertical Clearances (overhead wires / bridge portals)
+    for (const c of doc.clearances) {
+      const col: [number, number, number, number] = c.status === 'PASS'
+        ? [0.22, 0.94, 0.58, 1.0]
+        : [0.98, 0.32, 0.32, 1.0];
+      pushSeg(c.groundPoint, c.topPoint, col);
+      const r = 0.38;
+      pushSeg([c.topPoint[0] - r, c.topPoint[1], c.topPoint[2]], [c.topPoint[0] + r, c.topPoint[1], c.topPoint[2]], col);
+      pushSeg([c.groundPoint[0] - r, c.groundPoint[1], c.groundPoint[2]], [c.groundPoint[0] + r, c.groundPoint[1], c.groundPoint[2]], col);
+    }
+
+    // Active RANSAC Construction Plane translucent wireframe grid
+    if (activePlane) {
+      const ext = Math.min(18, Math.max(6, activePlane.extent));
+      const steps = 8;
+      const gridCol: [number, number, number, number] = [0.18, 0.92, 0.72, 0.58];
+      for (let i = -steps; i <= steps; i++) {
+        const s = (i / steps) * ext;
+        const uOff = scale3(activePlane.u, s);
+        const vMax = scale3(activePlane.v, ext);
+        pushSeg(sub3(add3(activePlane.origin, uOff), vMax), add3(add3(activePlane.origin, uOff), vMax), gridCol);
+
+        const vOff = scale3(activePlane.v, s);
+        const uMax = scale3(activePlane.u, ext);
+        pushSeg(sub3(add3(activePlane.origin, vOff), uMax), add3(add3(activePlane.origin, vOff), uMax), gridCol);
+      }
+      // Surface normal arrow
+      pushSeg(activePlane.origin, add3(activePlane.origin, scale3(activePlane.normal, 2.5)), [0.98, 0.94, 0.45, 0.95]);
+    }
+
+    // Cross-section slice boundary frame
+    if (config.sliceEnabled) {
+      const b = this.getSceneBounds();
+      const sCol: [number, number, number, number] = [0.22, 0.88, 0.98, 0.55];
+      for (const sgn of [-1, 1]) {
+        const coord = config.slicePos + sgn * config.sliceHalfThick;
+        if (config.sliceAxis === 'x') {
+          pushSeg([coord, b.min[1], 0], [coord, b.max[1], 0], sCol);
+          pushSeg([coord, b.min[1], 46], [coord, b.max[1], 46], sCol);
+          pushSeg([coord, b.min[1], 0], [coord, b.min[1], 46], sCol);
+          pushSeg([coord, b.max[1], 0], [coord, b.max[1], 46], sCol);
+        } else {
+          pushSeg([b.min[0], coord, 0], [b.max[0], coord, 0], sCol);
+          pushSeg([b.min[0], coord, 46], [b.max[0], coord, 46], sCol);
+          pushSeg([b.min[0], coord, 0], [b.min[0], coord, 46], sCol);
+          pushSeg([b.max[0], coord, 0], [b.max[0], coord, 46], sCol);
+        }
+      }
+    }
+
+    // Hover PCA Snap 3D Reticle
+    if (hoverSnapPos) {
+      const r = 0.45;
+      const c: [number, number, number, number] = [0.24, 0.98, 0.92, 1.0];
+      pushSeg([hoverSnapPos[0] - r, hoverSnapPos[1], hoverSnapPos[2]], [hoverSnapPos[0] + r, hoverSnapPos[1], hoverSnapPos[2]], c);
+      pushSeg([hoverSnapPos[0], hoverSnapPos[1] - r, hoverSnapPos[2]], [hoverSnapPos[0], hoverSnapPos[1] + r, hoverSnapPos[2]], c);
+      pushSeg([hoverSnapPos[0], hoverSnapPos[1], hoverSnapPos[2] - r], [hoverSnapPos[0], hoverSnapPos[1], hoverSnapPos[2] + r], c);
+    }
+
+    const numVerts = Math.floor(verts.length / 7);
+    if (numVerts === 0) return 0;
+    if (verts.length > this.overlayCapFloats) {
+      this.overlayVertBuf.destroy();
+      this.overlayCapFloats = Math.ceil(verts.length * 1.5);
+      this.overlayVertBuf = this.device.createBuffer({
+        size: this.overlayCapFloats * 4,
+        usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
+      });
+    }
+    this.device.queue.writeBuffer(this.overlayVertBuf, 0, new Float32Array(verts));
+    return numVerts;
   }
 
   render(
@@ -514,469 +1157,645 @@ export class WebGpuPointCloudRenderer implements IPointCloudRenderer {
     hoverSnapPos: Vec3 | null,
     activePlane: ConstructionPlane | null,
   ): FrameTelemetry {
-    const t0 = performance.now();
-    if (this.disposed) {
-      return this.buildTelemetry();
-    }
+    const now = performance.now();
+    const dtMs = Math.max(1, Math.min(250, now - this.lastFrameNow));
+    this.lastFrameNow = now;
+    this.smoothFrameMs = this.smoothFrameMs * 0.9 + dtMs * 0.1;
+    this.smoothFps = 1000 / Math.max(1, this.smoothFrameMs);
 
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    const width = Math.max(1, Math.floor(this.canvas.clientWidth * dpr));
-    const height = Math.max(1, Math.floor(this.canvas.clientHeight * dpr));
+    this.ensureScreenResources();
 
-    if (this.canvas.width !== width || this.canvas.height !== height) {
-      this.canvas.width = width;
-      this.canvas.height = height;
-    }
-    this.ensureFramebuffers(width, height);
-
-    const aspect = width / height;
-    const { view, proj, vp } = camera.getViewProjection(aspect);
     const eye = camera.getEyePosition();
+    const aspect = this.width / Math.max(1, this.height);
+    const worldUp: Vec3 = Math.abs(camera.pitch) > Math.PI * 0.485
+      ? [-Math.cos(camera.yaw), -Math.sin(camera.yaw), 0]
+      : [0, 0, 1];
 
-    // Build compute dispatch batches:
-    // - Uploaded CPU octree cloud: per-node frustum-culled LOD chunks
-    // - GPU-generated 10M–50M cloud: full-speed contiguous progressive prefix up to pointBudget
-    const batchCpu = new Uint32Array(MAX_BATCH_SLOTS * (BATCH_SLOT_STRIDE / 4));
-    const batches: Array<{ slot: number; workgroups: number }> = [];
-    let totalDrawn = 0;
+    // Camera-relative Float64 -> Float32 view matrix (eye sits at origin!) for sub-mm RTC stability
+    const relTarget = sub3(camera.target, eye);
+    const viewRel = mat4LookAt([0, 0, 0], relTarget, worldUp);
+    const proj = camera.projection === 'orthographic'
+      ? mat4OrthoWebGPU(
+          -Math.tan(camera.fovRad * 0.5) * camera.distance * aspect,
+          Math.tan(camera.fovRad * 0.5) * camera.distance * aspect,
+          -Math.tan(camera.fovRad * 0.5) * camera.distance,
+          Math.tan(camera.fovRad * 0.5) * camera.distance,
+          -camera.far * 0.5,
+          camera.far,
+        )
+      : mat4PerspectiveWebGPU(camera.fovRad, aspect, camera.near, camera.far);
+    const vpRel = mat4Multiply(proj, viewRel);
+    const invVpRel = mat4Invert(vpRel) ?? new Float32Array(16);
 
-    if (!this.gpuGenerated && this.cloud) {
-      const frustumPlanes = extractFrustumPlanes(vp);
-      const sel = selectVisibleLODChunks(
-        this.cloud,
-        frustumPlanes,
-        eye,
-        height,
-        camera.fovRad,
-        config.pointBudget,
-        config.clipEnabled && !config.clipInvert ? config.clipBox : null,
-      );
-      this.lastChunks = sel.chunks;
-      this.lastDrawStats = {
-        visibleNodes: sel.visibleNodes,
-        culledNodes: sel.culledNodes,
-        totalDrawn: sel.totalDrawn,
-      };
-      let slot = 0;
-      for (let i = 0; i < sel.chunks.length && slot < MAX_BATCH_SLOTS; i++) {
-        const ch = sel.chunks[i];
-        const u32Base = slot * (BATCH_SLOT_STRIDE / 4);
-        batchCpu[u32Base] = ch.node.offset;
-        batchCpu[u32Base + 1] = ch.drawCount;
-        batchCpu[u32Base + 2] = this.pointsCount;
-        batchCpu[u32Base + 3] = 0;
-        batches.push({ slot, workgroups: Math.ceil(ch.drawCount / WG_SIZE) });
-        totalDrawn += ch.drawCount;
-        slot++;
+    // Full local-world VP solely for 6-plane Gribb–Hartmann frustum extraction
+    const viewWorld = mat4LookAt(eye, camera.target, worldUp);
+    const vpWorld = mat4Multiply(proj, viewWorld);
+    const planes = extractFrustumPlanesWebGPU(vpWorld);
+
+    const prof = HARDWARE_PROFILES[this.activeProfileId];
+    const projScaleY = (this.height * 0.5) / Math.tan(camera.fovRad * 0.5);
+    const tSec = (now - this.startTime) * 0.001;
+
+    // Pack FrameUniforms (exact 384 bytes)
+    this.frameF32.set(vpRel, 0);      // 0..15
+    this.frameF32.set(invVpRel, 16);  // 16..31
+    for (let p = 0; p < 6; p++) {
+      this.frameF32.set(planes[p], 32 + p * 4); // 32..55
+    }
+    this.frameF32[56] = eye[0];
+    this.frameF32[57] = eye[1];
+    this.frameF32[58] = eye[2];
+    this.frameF32[59] = tSec;
+
+    this.frameF32[60] = config.utmOrigin[0];
+    this.frameF32[61] = config.utmOrigin[1];
+    this.frameF32[62] = config.utmOrigin[2];
+    this.frameF32[63] = config.simulateFloat32Jitter ? 1.0 : 0.0;
+
+    this.frameF32[64] = this.width;
+    this.frameF32[65] = this.height;
+    this.frameF32[66] = projScaleY;
+    this.frameF32[67] = prof.lodDensity;
+
+    this.frameU32[68] = COLOR_MODE_MAP[config.colorMode] ?? 0;
+    this.frameU32[69] = config.edlEnabled ? 1 : 0;
+    this.frameU32[70] = config.lodEnabled ? 1 : 0;
+    this.frameU32[71] = config.holeFillEnabled ? 1 : 0;
+
+    this.frameU32[72] = config.sliceEnabled ? 1 : 0;
+    this.frameU32[73] = config.sliceAxis === 'x' ? 0 : 1;
+    this.frameU32[74] = this.totalBatches;
+    this.frameU32[75] = activePlane ? 1 : 0;
+
+    this.frameF32[76] = config.slicePos;
+    this.frameF32[77] = config.sliceHalfThick;
+    this.frameF32[78] = config.edlStrength;
+    this.frameF32[79] = prof.highQualityLagoon ? 1.0 : 0.0;
+
+    this.frameF32[80] = activePlane ? activePlane.origin[0] : 0;
+    this.frameF32[81] = activePlane ? activePlane.origin[1] : 0;
+    this.frameF32[82] = activePlane ? activePlane.origin[2] : 0;
+    this.frameF32[83] = 0.06; // ±60 mm tolerance
+
+    this.frameF32[84] = activePlane ? activePlane.normal[0] : 0;
+    this.frameF32[85] = activePlane ? activePlane.normal[1] : 0;
+    this.frameF32[86] = activePlane ? activePlane.normal[2] : 1;
+    this.frameF32[87] = 0;
+
+    this.frameF32[88] = config.clipBox.min[0];
+    this.frameF32[89] = config.clipBox.min[1];
+    this.frameF32[90] = config.clipBox.min[2];
+    this.frameF32[91] = config.clipEnabled ? 1.0 : 0.0;
+
+    this.frameF32[92] = config.clipBox.max[0];
+    this.frameF32[93] = config.clipBox.max[1];
+    this.frameF32[94] = config.clipBox.max[2];
+    this.frameF32[95] = 0;
+
+    this.device.queue.writeBuffer(this.frameUniformBuf, 0, this.frameUniformCpu);
+
+    const overlayVertCount = this.buildOverlayGeometry(doc, activeDraftPoints, hoverSnapPos, activePlane, config);
+    const enc = this.device.createCommandEncoder({ label: 'frame' });
+    const swapView = this.context.getCurrentTexture().createView();
+
+    const recordTs = this.hasTimestamps && !this.tsPending && (this.frameCounter % 6 === 0) && this.shards.length > 0;
+    this.frameCounter++;
+
+    if (this.shards.length > 0 && this.depthBuf && this.winGbuf && this.depthTex && this.splatAccumTex) {
+      // Clear visibility buffers & indirect dispatch counters with zero shader overhead
+      enc.clearBuffer(this.depthBuf);
+      enc.clearBuffer(this.winGbuf);
+      enc.clearBuffer(this.cullCountersBuf);
+
+      const initIndirect = new Uint32Array([0, 1, 1, 0]);
+      for (const s of this.shards) {
+        this.device.queue.writeBuffer(s.indirectArgsBuf, 0, initIndirect);
       }
-    } else if (this.pointsCount > 0) {
-      const budget = Math.min(this.pointsCount, Math.max(250_000, config.pointBudget));
-      let offset = 0;
-      let slot = 0;
-      while (offset < budget && slot < MAX_BATCH_SLOTS) {
-        const cnt = Math.min(MAX_BATCH_PTS, budget - offset);
-        const u32Base = slot * (BATCH_SLOT_STRIDE / 4);
-        batchCpu[u32Base] = offset;
-        batchCpu[u32Base + 1] = cnt;
-        batchCpu[u32Base + 2] = this.pointsCount;
-        batchCpu[u32Base + 3] = 0;
-        batches.push({ slot, workgroups: Math.ceil(cnt / WG_SIZE) });
-        offset += cnt;
-        slot++;
+
+      // PASS 1: Batch Frustum + Slice Culling & Adaptive Prefix LOD
+      const cullPass = enc.beginComputePass({
+        label: 'cull',
+        ...(recordTs && this.tsQuerySet ? { timestampWrites: { querySet: this.tsQuerySet, beginningOfPassWriteIndex: 0 } } : {}),
+      });
+      cullPass.setPipeline(this.cullPipeline);
+      for (const s of this.shards) {
+        cullPass.setBindGroup(0, s.cullBindGroup);
+        cullPass.dispatchWorkgroups(Math.ceil(s.batchCount / 256));
       }
-      totalDrawn = budget;
-      this.lastChunks = [];
-      this.lastDrawStats = {
-        visibleNodes: batches.length,
-        culledNodes: 0,
-        totalDrawn: budget,
-      };
-    }
+      cullPass.end();
 
-    // Write FrameUniforms (384 bytes)
-    const uF32 = new Float32Array(96);
-    const uU32 = new Uint32Array(uF32.buffer);
-    uF32.set(view, 0);
-    uF32.set(proj, 16);
-    uF32.set(vp, 32);
-    uF32.set([width, height, config.pointSize, dpr], 48);
-    const bounds = this.gpuGenerated ? this.gpuBounds : (this.cloud?.bounds ?? this.gpuBounds);
-    uF32.set([bounds.min[2], bounds.max[2], config.edlStrength, config.edlRadius], 52);
-    uF32.set([config.utmOrigin[0], config.utmOrigin[1], config.utmOrigin[2], config.simulateFloat32Jitter ? 1 : 0], 56);
-    uF32.set([config.clipBox.min[0], config.clipBox.min[1], config.clipBox.min[2], config.clipEnabled ? 1 : 0], 60);
-    uF32.set([config.clipBox.max[0], config.clipBox.max[1], config.clipBox.max[2], config.clipInvert ? 1 : 0], 64);
-    uF32.set([config.sliceEnabled ? 1 : 0, config.sliceAxis === 'x' ? 0 : 1, config.slicePos, config.sliceHalfThick], 68);
-    if (activePlane) {
-      uF32.set([activePlane.origin[0], activePlane.origin[1], activePlane.origin[2], 1], 72);
-      uF32.set([activePlane.normal[0], activePlane.normal[1], activePlane.normal[2], camera.projection === 'orthographic' ? 1 : 0], 76);
-    } else {
-      uF32.set([0, 0, 0, 0], 72);
-      uF32.set([0, 0, 1, camera.projection === 'orthographic' ? 1 : 0], 76);
-    }
-    uU32[80] = this.pointsCount;
-    uU32[81] = COLOR_MODE_UINT[config.colorMode];
-    uU32[82] = config.classMask >>> 0;
-    uU32[83] = config.edlEnabled ? 1 : 0;
+      if (config.renderStyle === 'surfels' && this.surfelBuf && this.splatRenderBindGroup && this.splatResolveBindGroup) {
+        // UNIFIED 2D GAUSSIAN SURFEL (EWA) PIPELINE
+        this.device.queue.writeBuffer(this.splatIndirectBuf, 0, new Uint32Array([6, 0, 0, 0]));
+        const estVisible = Math.max(1, this.lastDrawnPoints || this.totalPoints);
+        const strideScale = Math.max(1, Math.ceil(estVisible / Math.max(1, prof.maxSurfels)));
+        this.device.queue.writeBuffer(this.splatParamsBuf, 0, new Uint32Array([prof.maxSurfels, strideScale, 0, 0]));
 
-    this.device.queue.writeBuffer(this.uniformBuf, 0, uF32.buffer, 0, 384);
-    if (batches.length > 0) {
-      this.device.queue.writeBuffer(this.batchBuf, 0, batchCpu.buffer, 0, batches.length * BATCH_SLOT_STRIDE);
-    }
+        const buildPass = enc.beginComputePass({ label: 'splatBuild' });
+        buildPass.setPipeline(this.splatBuildPipeline);
+        for (const s of this.shards) {
+          if (!s.splatBuildBindGroup) continue;
+          buildPass.setBindGroup(0, s.splatBuildBindGroup);
+          buildPass.dispatchWorkgroupsIndirect(s.indirectArgsBuf, 0);
+        }
+        buildPass.end();
 
-    // Build CAD overlay vertex arrays
-    const { lineVerts, pointVerts } = this.buildOverlayBatch(config, doc, activeDraftPoints, hoverSnapPos, activePlane, camera.activePivot);
-    const totalFloats = lineVerts.length + pointVerts.length;
-    if (totalFloats > 0) {
-      const neededBytes = totalFloats * 4;
-      if (neededBytes > this.overlayBufCapacity) {
-        this.overlayBuf.destroy();
-        this.overlayBufCapacity = Math.max(neededBytes * 2, 65536 * 28);
-        this.overlayBuf = this.device.createBuffer({
-          label: 'mach9.overlayVerts',
-          size: this.overlayBufCapacity,
-          usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
+        // EWA Pass 1: Depth Pre-Pass with slight epsilon push-back
+        const sdPass = enc.beginRenderPass({
+          label: 'splatDepth',
+          colorAttachments: [],
+          depthStencilAttachment: {
+            view: this.depthTex.createView(),
+            depthClearValue: 1.0,
+            depthLoadOp: 'clear',
+            depthStoreOp: 'store',
+          },
         });
+        sdPass.setPipeline(this.splatDepthPipeline);
+        sdPass.setBindGroup(0, this.splatRenderBindGroup);
+        sdPass.drawIndirect(this.splatIndirectBuf, 0);
+        sdPass.end();
+
+        // EWA Pass 2: Additive 2D Gaussian accumulation into rgba16float
+        const saPass = enc.beginRenderPass({
+          label: 'splatAccum',
+          colorAttachments: [
+            {
+              view: this.splatAccumTex.createView(),
+              clearValue: { r: 0, g: 0, b: 0, a: 0 },
+              loadOp: 'clear',
+              storeOp: 'store',
+            },
+          ],
+          depthStencilAttachment: {
+            view: this.depthTex.createView(),
+            depthLoadOp: 'load',
+            depthStoreOp: 'store',
+          },
+        });
+        saPass.setPipeline(this.splatAccumPipeline);
+        saPass.setBindGroup(0, this.splatRenderBindGroup);
+        saPass.drawIndirect(this.splatIndirectBuf, 0);
+        saPass.end();
+
+        // EWA Pass 3: Normalize & Composite over Twilight Sky + Lagoon (keeps depthTex intact for CAD overlay!)
+        const sresPass = enc.beginRenderPass({
+          label: 'splatResolve',
+          colorAttachments: [{ view: swapView, clearValue: { r: 0.04, g: 0.06, b: 0.12, a: 1 }, loadOp: 'clear', storeOp: 'store' }],
+          ...(recordTs && this.tsQuerySet ? { timestampWrites: { querySet: this.tsQuerySet, endOfPassWriteIndex: 1 } } : {}),
+        });
+        sresPass.setPipeline(this.splatResolvePipeline);
+        sresPass.setBindGroup(0, this.splatResolveBindGroup);
+        sresPass.draw(3);
+        sresPass.end();
+      } else if (this.resolveBindGroup) {
+        // SCHÜTZ HPG 2022 COMPUTE POINT CLOUD PIPELINE (Up to 500M points!)
+        const rdPass = enc.beginComputePass({ label: 'rasterDepth' });
+        rdPass.setPipeline(this.rasterDepthPipeline);
+        for (const s of this.shards) {
+          if (!s.rasterDepthBindGroup) continue;
+          rdPass.setBindGroup(0, s.rasterDepthBindGroup);
+          rdPass.dispatchWorkgroupsIndirect(s.indirectArgsBuf, 0);
+        }
+        rdPass.end();
+
+        const riPass = enc.beginComputePass({ label: 'rasterId' });
+        riPass.setPipeline(this.rasterIdPipeline);
+        for (const s of this.shards) {
+          if (!s.rasterIdBindGroup) continue;
+          riPass.setBindGroup(0, s.rasterIdBindGroup);
+          riPass.dispatchWorkgroupsIndirect(s.indirectArgsBuf, 0);
+        }
+        riPass.end();
+
+        const resPass = enc.beginRenderPass({
+          label: 'resolve',
+          colorAttachments: [{ view: swapView, clearValue: { r: 0.04, g: 0.06, b: 0.12, a: 1 }, loadOp: 'clear', storeOp: 'store' }],
+          depthStencilAttachment: {
+            view: this.depthTex.createView(),
+            depthClearValue: 1.0,
+            depthLoadOp: 'clear',
+            depthStoreOp: 'store',
+          },
+          ...(recordTs && this.tsQuerySet ? { timestampWrites: { querySet: this.tsQuerySet, endOfPassWriteIndex: 1 } } : {}),
+        });
+        resPass.setPipeline(this.resolvePipeline);
+        resPass.setBindGroup(0, this.resolveBindGroup);
+        resPass.draw(3);
+        resPass.end();
       }
-      const combined = new Float32Array(totalFloats);
-      combined.set(lineVerts, 0);
-      combined.set(pointVerts, lineVerts.length);
-      this.device.queue.writeBuffer(this.overlayBuf, 0, combined.buffer);
-    }
 
-    const enc = this.device.createCommandEncoder({ label: 'mach9.frame' });
-
-    // COMPUTE PASS 1: Clear software depth / color / pickId buffers
-    if (this.clearBg) {
-      const p = enc.beginComputePass({ label: 'clear' });
-      p.setPipeline(this.clearPipeline);
-      p.setBindGroup(0, this.clearBg);
-      p.dispatchWorkgroups(Math.ceil((width * height) / WG_SIZE));
-      p.end();
-    }
-
-    // COMPUTE PASS 2: Schütz Atomic Depth Visibility Pass
-    if (this.depthBg && batches.length > 0) {
-      const p = enc.beginComputePass({ label: 'sw_depth' });
-      p.setPipeline(this.depthPipeline);
-      for (const b of batches) {
-        p.setBindGroup(0, this.depthBg, [b.slot * BATCH_SLOT_STRIDE]);
-        p.dispatchWorkgroups(b.workgroups);
+      // PASS 5: Depth-Tested 3D CAD Vector Overlay (Polylines, Planes, Leaders, Snap Reticle)
+      if (overlayVertCount > 0) {
+        const ovPass = enc.beginRenderPass({
+          label: 'cadOverlay',
+          colorAttachments: [{ view: swapView, loadOp: 'load', storeOp: 'store' }],
+          depthStencilAttachment: {
+            view: this.depthTex.createView(),
+            depthLoadOp: 'load',
+            depthStoreOp: 'store',
+          },
+        });
+        ovPass.setPipeline(this.overlayPipeline);
+        ovPass.setBindGroup(0, this.overlayBindGroup);
+        ovPass.setVertexBuffer(0, this.overlayVertBuf, 0, overlayVertCount * 7 * 4);
+        ovPass.draw(overlayVertCount);
+        ovPass.end();
       }
-      p.end();
-    }
 
-    // COMPUTE PASS 3: Depth-Tested Colorization + Zero-Pass 32-Bit Pick ID Write
-    if (this.colorBg && batches.length > 0) {
-      const p = enc.beginComputePass({ label: 'sw_color_id' });
-      p.setPipeline(this.colorPipeline);
-      for (const b of batches) {
-        p.setBindGroup(0, this.colorBg, [b.slot * BATCH_SLOT_STRIDE]);
-        p.dispatchWorkgroups(b.workgroups);
+      // Non-blocking telemetry readback every 6 frames
+      if (!this.countersPending && (this.frameCounter % 6 === 1)) {
+        enc.copyBufferToBuffer(this.cullCountersBuf, 0, this.countersReadBuf, 0, 16);
+        enc.copyBufferToBuffer(this.splatIndirectBuf, 0, this.countersReadBuf, 16, 16);
+        this.countersPending = true;
       }
-      p.end();
-    }
 
-    // RENDER PASS 4: Fullscreen Eye-Dome Lighting (EDL) Resolve + 3D CAD Vector Overlays
-    const viewTex = this.context.getCurrentTexture().createView();
-    const rp = enc.beginRenderPass({
-      label: 'resolve_edl_and_cad',
-      colorAttachments: [{
-        view: viewTex,
-        loadOp: 'clear',
-        storeOp: 'store',
-        clearValue: { r: 0.043, g: 0.062, b: 0.102, a: 1.0 },
-      }],
-    });
-
-    if (this.resolveBg) {
-      rp.setPipeline(this.resolvePipeline);
-      rp.setBindGroup(0, this.resolveBg);
-      rp.draw(3);
+      if (recordTs && this.tsQuerySet && this.tsResolveBuf && this.tsReadBuf) {
+        enc.resolveQuerySet(this.tsQuerySet, 0, 2, this.tsResolveBuf, 0);
+        enc.copyBufferToBuffer(this.tsResolveBuf, 0, this.tsReadBuf, 0, 16);
+        this.tsPending = true;
+      }
+    } else {
+      // Clean twilight backdrop while initial GPU materialization runs
+      const clearPass = enc.beginRenderPass({
+        colorAttachments: [{ view: swapView, clearValue: { r: 0.06, g: 0.08, b: 0.16, a: 1 }, loadOp: 'clear', storeOp: 'store' }],
+      });
+      clearPass.end();
     }
-
-    if (lineVerts.length > 0) {
-      rp.setPipeline(this.overlayLinePipeline);
-      rp.setBindGroup(0, this.overlayBg);
-      rp.setVertexBuffer(0, this.overlayBuf, 0, lineVerts.length * 4);
-      rp.draw(lineVerts.length / 7);
-    }
-    if (pointVerts.length > 0) {
-      rp.setPipeline(this.overlayPointPipeline);
-      rp.setBindGroup(0, this.overlayBg);
-      rp.setVertexBuffer(0, this.overlayBuf, lineVerts.length * 4, pointVerts.length * 4);
-      rp.draw(pointVerts.length / 7);
-    }
-    rp.end();
 
     this.device.queue.submit([enc.finish()]);
 
-    const now = performance.now();
-    this.lastFrameMs = this.lastFrameMs * 0.85 + (now - t0) * 0.15;
-    this.fpsFrames++;
-    if (now - this.fpsLastTime >= 400) {
-      this.currentFps = (this.fpsFrames * 1000) / (now - this.fpsLastTime);
-      this.fpsFrames = 0;
-      this.fpsLastTime = now;
+    if (this.countersPending && this.countersReadBuf.mapState === 'unmapped') {
+      void this.countersReadBuf.mapAsync(GPUMapMode.READ).then(() => {
+        const data = new Uint32Array(this.countersReadBuf.getMappedRange());
+        this.lastVisibleBatches = data[0];
+        this.lastDrawnPoints = data[1];
+        this.lastFarBatches = data[2];
+        this.lastNearBatches = data[3];
+        this.lastSurfelCount = data[5];
+        this.countersReadBuf.unmap();
+        this.countersPending = false;
+      }).catch(() => { this.countersPending = false; });
     }
-    void totalDrawn;
 
-    return this.buildTelemetry();
-  }
+    if (this.tsPending && this.tsReadBuf && this.tsReadBuf.mapState === 'unmapped') {
+      void this.tsReadBuf.mapAsync(GPUMapMode.READ).then(() => {
+        const big = new BigUint64Array(this.tsReadBuf!.getMappedRange());
+        const ns = Number(big[1] - big[0]);
+        if (ns > 0 && ns < 500_000_000) {
+          this.lastGpuPassMs = this.lastGpuPassMs < 0 ? ns * 1e-6 : this.lastGpuPassMs * 0.8 + (ns * 1e-6) * 0.2;
+        }
+        this.tsReadBuf!.unmap();
+        this.tsPending = false;
+      }).catch(() => { this.tsPending = false; });
+    }
 
-  private buildTelemetry(): FrameTelemetry {
     return {
-      backend: 'webgpu',
-      backendDetail: `WebGPU Compute · ${this.adapterName}`,
-      fps: Math.round(this.currentFps),
-      frameMs: Number(this.lastFrameMs.toFixed(2)),
-      lastPickMs: Number(this.lastPickMs.toFixed(2)),
-      drawnPoints: this.lastDrawStats.totalDrawn,
-      totalPoints: this.pointsCount,
-      visibleNodes: this.lastDrawStats.visibleNodes,
-      culledNodes: this.lastDrawStats.culledNodes,
-      vramMb: Number(((this.pointsCount * 16) / (1024 * 1024)).toFixed(1)),
-      hasEdl: true,
-      gpuGenerated: this.gpuGenerated,
-      maxSupportedPoints: this.maxSupportedPoints,
+      profileId: this.activeProfileId,
+      profileLabel: this.customCloudLabel ? `Imported · ${this.customCloudLabel}` : (this.activeProfileLabel || prof.shortLabel),
+      gpuName: this.gpuInfo.displayLabel,
+      renderStyle: config.renderStyle,
+      fps: this.smoothFps,
+      frameMs: this.smoothFrameMs,
+      gpuPassMs: this.lastGpuPassMs,
+      lastPickMs: this.lastPickMs,
+      totalPoints: this.totalPoints,
+      drawnPoints: this.lastDrawnPoints,
+      visibleBatches: this.lastVisibleBatches,
+      totalBatches: this.totalBatches,
+      farBatches: this.lastFarBatches,
+      nearBatches: this.lastNearBatches,
+      shardCount: this.shards.length,
+      vramMb: this.vramMb,
+      surfelCount: config.renderStyle === 'surfels' ? this.lastSurfelCount : 0,
+      lodEnabled: config.lodEnabled,
+      genMs: this.genMs,
+      isGenerating: this.isGenerating,
+      genProgress: this.genProgress,
     };
-  }
-
-  /** Sync stub (WebGPU readback is inherently async; workbench uses pickAtAsync when present) */
-  pickAt(): PickHit | null {
-    return null;
   }
 
   /**
-   * Zero-Pass Async 32-Bit GPU Picking:
-   * Copies ONLY a 17x17 pixel sub-window (1,156 bytes) from `pickIdBuf` (already written during
-   * the software raster pass!) — zero extra geometry pass, works identically up to 50M points!
+   * Zero-Pass GPU Cursor Picking: reads a tiny 9x9 pixel patch (2.5 KB) directly from `winGbuf`
+   * to return the exact 20-bit (~8 µm) world coordinate, normal, class, intensity, and pointId!
    */
   async pickAtAsync(clientOffsetX: number, clientOffsetY: number): Promise<PickHit | null> {
-    if (this.disposed || this.pickInFlight || !this.pickIdBuf || !this.pointsBuf) return null;
-    if (this.fbWidth <= 0 || this.fbHeight <= 0) return null;
+    if (this.pickBusy || !this.winGbuf || this.width < 4 || this.height < 4 || this.shards.length === 0) {
+      return null;
+    }
+    const dpr = this.width / Math.max(1, this.canvas.clientWidth || this.width);
+    const cx = Math.floor(clientOffsetX * dpr);
+    const cy = Math.floor(clientOffsetY * dpr);
+    if (cx < 0 || cx >= this.width || cy < 0 || cy >= this.height) return null;
 
-    this.pickInFlight = true;
+    this.pickBusy = true;
     const t0 = performance.now();
     try {
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      const px = Math.floor(clientOffsetX * dpr);
-      const py = Math.floor(clientOffsetY * dpr);
-      if (px < 0 || py < 0 || px >= this.fbWidth || py >= this.fbHeight) return null;
-
-      const half = 8;
-      const x0 = Math.max(0, px - half);
-      const y0 = Math.max(0, py - half);
-      const x1 = Math.min(this.fbWidth - 1, px + half);
-      const y1 = Math.min(this.fbHeight - 1, py + half);
-      const sw = x1 - x0 + 1;
-      const sh = y1 - y0 + 1;
-
-      const enc = this.device.createCommandEncoder({ label: 'mach9.pickCopy' });
-      for (let r = 0; r < sh; r++) {
-        const srcOffset = ((y0 + r) * this.fbWidth + x0) * 4;
-        const dstOffset = r * sw * 4;
-        enc.copyBufferToBuffer(this.pickIdBuf, srcOffset, this.pickWindowStaging, dstOffset, sw * 4);
+      const half = 4;
+      const x0 = Math.max(0, Math.min(this.width - 9, cx - half));
+      const y0 = Math.max(0, Math.min(this.height - 9, cy - half));
+      const enc = this.device.createCommandEncoder();
+      for (let r = 0; r < 9; r++) {
+        const srcOff = ((y0 + r) * this.width + x0) * PIXEL_HIT_BYTES;
+        enc.copyBufferToBuffer(this.winGbuf, srcOff, this.pickReadBuf, r * 9 * PIXEL_HIT_BYTES, 9 * PIXEL_HIT_BYTES);
       }
       this.device.queue.submit([enc.finish()]);
+      await this.pickReadBuf.mapAsync(GPUMapMode.READ);
+      const raw = this.pickReadBuf.getMappedRange();
+      const u32 = new Uint32Array(raw);
+      const f32 = new Float32Array(raw);
 
-      await this.pickWindowStaging.mapAsync(GPUMapMode.READ, 0, sw * sh * 4);
-      const copy = new Uint32Array(this.pickWindowStaging.getMappedRange(0, sw * sh * 4).slice(0));
-      this.pickWindowStaging.unmap();
-
-      const cx = px - x0;
-      const cy = py - y0;
-      let bestId = 0;
-      let bestD2 = Infinity;
-      for (let r = 0; r < sh; r++) {
-        for (let c = 0; c < sw; c++) {
-          const id = copy[r * sw + c];
+      let bestDist2 = Infinity;
+      let bestHit: PickHit | null = null;
+      for (let r = 0; r < 9; r++) {
+        for (let c = 0; c < 9; c++) {
+          const i8 = (r * 9 + c) * 8;
+          const id = u32[i8];
           if (id === 0) continue;
-          const d2 = (c - cx) * (c - cx) + (r - cy) * (r - cy);
-          if (d2 < bestD2) {
-            bestD2 = d2;
-            bestId = id;
+          const dx = (x0 + c) - cx;
+          const dy = (y0 + r) - cy;
+          const d2 = dx * dx + dy * dy;
+          if (d2 < bestDist2) {
+            bestDist2 = d2;
+            const attr = u32[i8 + 1];
+            const normW = u32[i8 + 2];
+            const ox = ((normW & 255) / 255) * 2 - 1;
+            const oy = (((normW >> 8) & 255) / 255) * 2 - 1;
+            let nx = ox, ny = oy, nz = 1 - Math.abs(ox) - Math.abs(oy);
+            if (nz < 0) {
+              const tx = (1 - Math.abs(oy)) * (ox >= 0 ? 1 : -1);
+              const ty = (1 - Math.abs(ox)) * (oy >= 0 ? 1 : -1);
+              nx = tx; ny = ty;
+            }
+            const nl = Math.hypot(nx, ny, nz) || 1;
+            bestHit = {
+              pointIndex: id - 1,
+              position: [f32[i8 + 4], f32[i8 + 5], f32[i8 + 6]],
+              normal: [nx / nl, ny / nl, nz / nl],
+              pointClass: (attr >> 24) & 255,
+              pointIntensity: (normW >> 16) & 255,
+              materialId: (normW >> 24) & 15,
+              pickMs: performance.now() - t0,
+            };
           }
         }
       }
-
-      if (bestId === 0) {
-        const ms = performance.now() - t0;
-        this.lastPickMs = this.lastPickMs * 0.7 + ms * 0.3;
-        return null;
-      }
-
-      const ptIdx = bestId - 1;
-      let position: Vec3;
-      let pointClass = 1;
-      let pointIntensity = 128;
-
-      if (!this.gpuGenerated && this.cloud && ptIdx < this.cloud.count) {
-        const p3 = ptIdx * 3;
-        position = [this.cloud.positions[p3], this.cloud.positions[p3 + 1], this.cloud.positions[p3 + 2]];
-        pointClass = this.cloud.rgba[ptIdx * 4 + 3];
-        pointIntensity = this.cloud.intensity[ptIdx];
-      } else {
-        // Read exact 16-byte GPU-generated point directly from VRAM!
-        const enc2 = this.device.createCommandEncoder({ label: 'mach9.pickPointRead' });
-        enc2.copyBufferToBuffer(this.pointsBuf, ptIdx * 16, this.pickPointStaging, 0, 16);
-        this.device.queue.submit([enc2.finish()]);
-        await this.pickPointStaging.mapAsync(GPUMapMode.READ, 0, 16);
-        const ptBuf = this.pickPointStaging.getMappedRange(0, 16).slice(0);
-        this.pickPointStaging.unmap();
-        const f32 = new Float32Array(ptBuf);
-        const u32 = new Uint32Array(ptBuf);
-        position = [f32[0], f32[1], f32[2]];
-        pointClass = (u32[3] >>> 18) & 31;
-        pointIntensity = (u32[3] >>> 23) & 255;
-      }
-
-      const pickMs = performance.now() - t0;
-      this.lastPickMs = this.lastPickMs * 0.7 + pickMs * 0.3;
-      return { pointIndex: ptIdx, position, pointClass, pointIntensity, pickMs };
+      this.pickReadBuf.unmap();
+      this.lastPickMs = performance.now() - t0;
+      if (bestHit) bestHit.pickMs = this.lastPickMs;
+      return bestHit;
     } catch {
       return null;
     } finally {
-      this.pickInFlight = false;
+      this.pickBusy = false;
     }
   }
 
-  private buildOverlayBatch(
-    config: RenderConfig,
-    doc: CadDocument,
-    activeDraftPoints: Vec3[],
-    hoverSnapPos: Vec3 | null,
-    activePlane: ConstructionPlane | null,
-    activePivot: Vec3 | null,
-  ): { lineVerts: number[]; pointVerts: number[] } {
-    const lineVerts: number[] = [];
-    const pointVerts: number[] = [];
+  /**
+   * GPU Point Query: filters the 48B CPU batch table to find intersecting batches, then runs `QUERY_WGSL`
+   * on ONLY those batches to return up to `maxPoints` exact 20-bit (~8 µm) points for PCA snapping,
+   * RANSAC construction plane extraction, and 2D cross-section profile plotting — even at 500M points!
+   */
+  async queryPointsAsync(
+    mode: 'radius' | 'slice-x' | 'slice-y',
+    center: Vec3,
+    radiusOrHalfThick: number,
+    maxPoints = 2400,
+  ): Promise<GpuPointSample> {
+    const empty: GpuPointSample = { xyz: [], normals: [], classes: [], intensities: [], count: 0, queryMs: 0 };
+    if (this.queryBusy || !this.compiledScene || !this.batchHeaderBuf || this.shards.length === 0) return empty;
 
-    const pushLine = (a: Vec3, b: Vec3, c: [number, number, number, number]) => {
-      lineVerts.push(a[0], a[1], a[2], c[0], c[1], c[2], c[3]);
-      lineVerts.push(b[0], b[1], b[2], c[0], c[1], c[2], c[3]);
-    };
-    const pushPoint = (p: Vec3, c: [number, number, number, number]) => {
-      pointVerts.push(p[0], p[1], p[2], c[0], c[1], c[2], c[3]);
-    };
-    const pushBox = (box: AABB, c: [number, number, number, number]) => {
-      const [x0, y0, z0] = box.min;
-      const [x1, y1, z1] = box.max;
-      const corners: Vec3[] = [
-        [x0, y0, z0], [x1, y0, z0], [x1, y1, z0], [x0, y1, z0],
-        [x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1],
-      ];
-      const edges = [
-        [0, 1], [1, 2], [2, 3], [3, 0],
-        [4, 5], [5, 6], [6, 7], [7, 4],
-        [0, 4], [1, 5], [2, 6], [3, 7],
-      ];
-      for (const [i, j] of edges) pushLine(corners[i], corners[j], c);
-    };
+    this.queryBusy = true;
+    const t0 = performance.now();
+    try {
+      const sc = this.compiledScene;
+      const byShard: number[][] = this.shards.map(() => []);
+      const r = radiusOrHalfThick;
 
-    if (config.showOctreeBounds) {
-      if (this.lastChunks.length > 0) {
-        for (const ch of this.lastChunks) {
-          const ratio = ch.drawCount / Math.max(1, ch.node.count);
-          pushBox(ch.node.bounds, ratio > 0.85 ? [0.22, 0.82, 0.96, 0.42] : [0.95, 0.68, 0.22, 0.34]);
+      for (let b = 0; b < sc.batchCount; b++) {
+        const ox = sc.cpuOrigins[b * 3];
+        const oy = sc.cpuOrigins[b * 3 + 1];
+        const oz = sc.cpuOrigins[b * 3 + 2];
+        const mx = ox + sc.cpuExtents[b * 3];
+        const my = oy + sc.cpuExtents[b * 3 + 1];
+        const mz = oz + sc.cpuExtents[b * 3 + 2];
+
+        let hit = false;
+        if (mode === 'radius') {
+          const cx = Math.max(ox, Math.min(center[0], mx));
+          const cy = Math.max(oy, Math.min(center[1], my));
+          const cz = Math.max(oz, Math.min(center[2], mz));
+          const d2 = (cx - center[0]) ** 2 + (cy - center[1]) ** 2 + (cz - center[2]) ** 2;
+          hit = d2 <= r * r;
+        } else if (mode === 'slice-x') {
+          hit = mx >= center[0] - r && ox <= center[0] + r;
+        } else {
+          hit = my >= center[1] - r && oy <= center[1] + r;
         }
-      } else if (this.cloud) {
-        for (const nd of this.cloud.nodes) pushBox(nd.bounds, [0.22, 0.92, 0.78, 0.28]);
+        if (hit) {
+          byShard[sc.cpuShardIdx[b]].push(b);
+        }
       }
-    }
 
-    if (config.clipEnabled) pushBox(config.clipBox, [0.22, 0.74, 0.98, 0.92]);
+      const totalCand = byShard.reduce((a, arr) => a + arr.length, 0);
+      if (totalCand === 0) return empty;
 
-    if (config.sliceEnabled) {
-      const b = this.gpuGenerated ? this.gpuBounds : (this.cloud?.bounds ?? this.gpuBounds);
-      const col: [number, number, number, number] = [0.98, 0.76, 0.22, 0.9];
-      if (config.sliceAxis === 'x') {
-        const x = config.slicePos;
-        pushBox({ min: [x - config.sliceHalfThick, b.min[1], b.min[2]], max: [x + config.sliceHalfThick, b.max[1], b.max[2]] }, col);
-      } else {
-        const y = config.slicePos;
-        pushBox({ min: [b.min[0], y - config.sliceHalfThick, b.min[2]], max: [b.max[0], y + config.sliceHalfThick, b.max[2]] }, col);
+      const cap = Math.min(MAX_QUERY_OUT, maxPoints);
+      // Choose deterministic stride so slab queries sample cleanly across the full monument!
+      const estPts = totalCand * BATCH_SIZE;
+      const stepStride = Math.max(1, Math.floor(estPts / (cap * 6)));
+
+      const modeCode = mode === 'radius' ? 0 : mode === 'slice-x' ? 1 : 2;
+      let submitted = false;
+
+      // Clear output counter once before scanning intersecting shards
+      const encClear = this.device.createCommandEncoder();
+      encClear.clearBuffer(this.queryCountBuf);
+      this.device.queue.submit([encClear.finish()]);
+
+      for (let si = 0; si < this.shards.length; si++) {
+        const cands = byShard[si];
+        if (cands.length === 0) continue;
+        const take = Math.min(cands.length, 1024);
+        const candArr = new Uint32Array(take);
+        const pickStep = cands.length / take;
+        for (let k = 0; k < take; k++) {
+          candArr[k] = cands[Math.floor(k * pickStep)];
+        }
+        this.device.queue.writeBuffer(this.queryCandBuf, 0, candArr);
+
+        const qBuf = new ArrayBuffer(32);
+        const qF = new Float32Array(qBuf);
+        const qU = new Uint32Array(qBuf);
+        qF[0] = center[0]; qF[1] = center[1]; qF[2] = center[2]; qF[3] = r;
+        qU[4] = modeCode; qU[5] = take; qU[6] = cap; qU[7] = stepStride;
+        this.device.queue.writeBuffer(this.queryParamsBuf, 0, qBuf);
+
+        const s = this.shards[si];
+        const bg = this.device.createBindGroup({
+          layout: this.queryPipeline.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: { buffer: this.queryParamsBuf } },
+            { binding: 1, resource: { buffer: this.batchHeaderBuf } },
+            { binding: 2, resource: { buffer: this.queryCandBuf } },
+            { binding: 3, resource: { buffer: s.phiBuf } },
+            { binding: 4, resource: { buffer: s.ploBuf } },
+            { binding: 5, resource: { buffer: s.attrBuf } },
+            { binding: 6, resource: { buffer: s.normBuf } },
+            { binding: 7, resource: { buffer: this.queryOutBuf } },
+            { binding: 8, resource: { buffer: this.queryCountBuf } },
+          ],
+        });
+
+        const enc = this.device.createCommandEncoder();
+        const pass = enc.beginComputePass();
+        pass.setPipeline(this.queryPipeline);
+        pass.setBindGroup(0, bg);
+        pass.dispatchWorkgroups(take);
+        pass.end();
+        this.device.queue.submit([enc.finish()]);
+        submitted = true;
       }
-    }
 
-    if (activePlane) {
-      const ext = activePlane.extent;
-      const step = ext > 12 ? 2.0 : 1.0;
-      const gridCol: [number, number, number, number] = [0.22, 0.92, 0.64, 0.55];
-      const borderCol: [number, number, number, number] = [0.22, 0.98, 0.68, 0.95];
-      const steps = Math.round(ext / step);
-      for (let k = -steps; k <= steps; k++) {
-        const off = k * step;
-        const c = Math.abs(k) === steps ? borderCol : gridCol;
-        pushLine(
-          add3(activePlane.origin, add3(scale3(activePlane.u, -ext), scale3(activePlane.v, off))),
-          add3(activePlane.origin, add3(scale3(activePlane.u, ext), scale3(activePlane.v, off))),
-          c,
-        );
-        pushLine(
-          add3(activePlane.origin, add3(scale3(activePlane.v, -ext), scale3(activePlane.u, off))),
-          add3(activePlane.origin, add3(scale3(activePlane.v, ext), scale3(activePlane.u, off))),
-          c,
-        );
+      if (!submitted) return empty;
+
+      const encCopy = this.device.createCommandEncoder();
+      encCopy.copyBufferToBuffer(this.queryCountBuf, 0, this.queryCountReadBuf, 0, 16);
+      encCopy.copyBufferToBuffer(this.queryOutBuf, 0, this.queryReadBuf, 0, cap * QUERY_OUT_BYTES);
+      this.device.queue.submit([encCopy.finish()]);
+
+      await Promise.all([
+        this.queryCountReadBuf.mapAsync(GPUMapMode.READ),
+        this.queryReadBuf.mapAsync(GPUMapMode.READ),
+      ]);
+      const rawCount = new Uint32Array(this.queryCountReadBuf.getMappedRange())[0];
+      const count = Math.min(cap, rawCount);
+      const outRaw = this.queryReadBuf.getMappedRange();
+      const f32 = new Float32Array(outRaw);
+      const u32 = new Uint32Array(outRaw);
+
+      const xyz: number[] = [];
+      const normals: number[] = [];
+      const classes: number[] = [];
+      const intensities: number[] = [];
+
+      for (let i = 0; i < count; i++) {
+        const i8 = i * 8;
+        xyz.push(f32[i8], f32[i8 + 1], f32[i8 + 2]);
+        intensities.push(f32[i8 + 3]);
+        const attr = u32[i8 + 4];
+        const normW = u32[i8 + 5];
+        classes.push((attr >> 24) & 255);
+        const ox = ((normW & 255) / 255) * 2 - 1;
+        const oy = (((normW >> 8) & 255) / 255) * 2 - 1;
+        let nx = ox, ny = oy, nz = 1 - Math.abs(ox) - Math.abs(oy);
+        if (nz < 0) {
+          nx = (1 - Math.abs(oy)) * (ox >= 0 ? 1 : -1);
+          ny = (1 - Math.abs(ox)) * (oy >= 0 ? 1 : -1);
+        }
+        const nl = Math.hypot(nx, ny, nz) || 1;
+        normals.push(nx / nl, ny / nl, nz / nl);
       }
-      pushLine(activePlane.origin, add3(activePlane.origin, scale3(activePlane.normal, 2.2)), [0.98, 0.92, 0.25, 1.0]);
+
+      this.queryCountReadBuf.unmap();
+      this.queryReadBuf.unmap();
+      return { xyz, normals, classes, intensities, count, queryMs: performance.now() - t0 };
+    } catch {
+      return empty;
+    } finally {
+      this.queryBusy = false;
+    }
+  }
+
+  /**
+   * Exports a standard 3D Gaussian Splatting `.ply` (surfel-initialized SH0, flat tangent discs,
+   * quaternion rotation aligned to each point's octahedral surface normal) directly from the GPU store!
+   */
+  async export3dgsPlyAsync(maxSplats = 4000): Promise<Blob> {
+    const sample = await this.queryPointsAsync('radius', [0, 12, 16], 160, Math.min(maxSplats, MAX_QUERY_OUT));
+    const n = sample.count;
+    const header = [
+      'ply',
+      'format ascii 1.0',
+      'comment Surfel-initialized 3DGS PLY (SH0, untrained) exported from Pure WebGPU LiDAR Workbench by Eric Levin',
+      `element vertex ${n}`,
+      'property float x',
+      'property float y',
+      'property float z',
+      'property float nx',
+      'property float ny',
+      'property float nz',
+      'property float f_dc_0',
+      'property float f_dc_1',
+      'property float f_dc_2',
+      'property float opacity',
+      'property float scale_0',
+      'property float scale_1',
+      'property float scale_2',
+      'property float rot_0',
+      'property float rot_1',
+      'property float rot_2',
+      'property float rot_3',
+      'end_header',
+    ];
+
+    const SH_C0 = 0.28209479177387814;
+    const lines = [...header];
+    const logDisk = Math.log(0.18).toFixed(4);
+    const logThin = Math.log(0.004).toFixed(4);
+    const logitOp = (2.2).toFixed(4); // sigmoid(2.2) ≈ 0.90
+
+    for (let i = 0; i < n; i++) {
+      const x = sample.xyz[i * 3];
+      const y = sample.xyz[i * 3 + 1];
+      const z = sample.xyz[i * 3 + 2];
+      const nx = sample.normals[i * 3];
+      const ny = sample.normals[i * 3 + 1];
+      const nz = sample.normals[i * 3 + 2];
+      // Quaternion rotating +Z (0,0,1) -> (nx,ny,nz)
+      let qw = 1 + nz, qx = -ny, qy = nx, qz = 0;
+      const ql = Math.hypot(qw, qx, qy, qz);
+      if (ql < 1e-5) { qw = 0; qx = 1; qy = 0; qz = 0; }
+      else { qw /= ql; qx /= ql; qy /= ql; qz /= ql; }
+
+      // Warm SH0 DC color from intensity/elevation
+      const inten = Math.max(0.15, Math.min(1.0, sample.intensities[i] / 255));
+      const f0 = ((0.72 * inten - 0.5) / SH_C0).toFixed(4);
+      const f1 = ((0.62 * inten - 0.5) / SH_C0).toFixed(4);
+      const f2 = ((0.50 * inten - 0.5) / SH_C0).toFixed(4);
+
+      lines.push(
+        `${x.toFixed(4)} ${y.toFixed(4)} ${z.toFixed(4)} ${nx.toFixed(4)} ${ny.toFixed(4)} ${nz.toFixed(4)} ${f0} ${f1} ${f2} ${logitOp} ${logDisk} ${logDisk} ${logThin} ${qw.toFixed(4)} ${qx.toFixed(4)} ${qy.toFixed(4)} ${qz.toFixed(4)}`,
+      );
     }
 
-    for (const poly of doc.polylines) {
-      const c = hexToRgba(CAD_LAYER_COLORS[poly.layer] ?? '#38bdf8', 1.0);
-      for (let i = 0; i < poly.points.length - 1; i++) pushLine(poly.points[i], poly.points[i + 1], c);
-      if (poly.closed && poly.points.length > 2) pushLine(poly.points[poly.points.length - 1], poly.points[0], c);
-      for (const pt of poly.points) pushPoint(pt, c);
-    }
-
-    for (const m of doc.distances) {
-      pushLine(m.a, m.b, [0.98, 0.80, 0.22, 1.0]);
-      const corner: Vec3 = [m.b[0], m.b[1], m.a[2]];
-      pushLine(m.a, corner, [0.98, 0.80, 0.22, 0.42]);
-      pushLine(corner, m.b, [0.35, 0.86, 0.98, 0.62]);
-    }
-
-    for (const c of doc.clearances) {
-      const col: [number, number, number, number] = c.status === 'PASS' ? [0.24, 0.95, 0.58, 1.0] : [0.98, 0.32, 0.28, 1.0];
-      pushLine(c.groundPoint, c.topPoint, col);
-      pushLine(add3(c.topPoint, [-0.4, 0, 0]), add3(c.topPoint, [0.4, 0, 0]), col);
-      pushLine(add3(c.groundPoint, [-0.4, 0, 0]), add3(c.groundPoint, [0.4, 0, 0]), col);
-    }
-
-    if (activeDraftPoints.length > 0) {
-      const dc: [number, number, number, number] = [0.98, 0.46, 0.92, 1.0];
-      for (let i = 0; i < activeDraftPoints.length - 1; i++) pushLine(activeDraftPoints[i], activeDraftPoints[i + 1], dc);
-      if (hoverSnapPos) pushLine(activeDraftPoints[activeDraftPoints.length - 1], hoverSnapPos, [0.98, 0.46, 0.92, 0.7]);
-    }
-
-    if (hoverSnapPos) {
-      const s = 0.22;
-      const sc: [number, number, number, number] = [0.22, 0.98, 0.85, 1.0];
-      pushLine(add3(hoverSnapPos, [-s, 0, 0]), add3(hoverSnapPos, [s, 0, 0]), sc);
-      pushLine(add3(hoverSnapPos, [0, -s, 0]), add3(hoverSnapPos, [0, s, 0]), sc);
-      pushLine(add3(hoverSnapPos, [0, 0, -s]), add3(hoverSnapPos, [0, 0, s]), sc);
-    }
-    if (activePivot) {
-      const s = 0.35;
-      const pc: [number, number, number, number] = [0.98, 0.78, 0.28, 0.95];
-      pushLine(add3(activePivot, [-s, 0, 0]), add3(activePivot, [s, 0, 0]), pc);
-      pushLine(add3(activePivot, [0, -s, 0]), add3(activePivot, [0, s, 0]), pc);
-      pushLine(add3(activePivot, [0, 0, -s]), add3(activePivot, [0, 0, s]), pc);
-    }
-
-    return { lineVerts, pointVerts };
+    return new Blob([lines.join('\n') + '\n'], { type: 'application/octet-stream' });
   }
 
   dispose(): void {
-    this.disposed = true;
-    this.pointsBuf?.destroy();
+    this.destroyShards();
+    this.batchHeaderBuf?.destroy();
+    this.primTableBuf?.destroy();
     this.depthBuf?.destroy();
-    this.colorBuf?.destroy();
-    this.pickIdBuf?.destroy();
-    this.uniformBuf.destroy();
-    this.batchBuf.destroy();
-    this.overlayBuf.destroy();
-    this.pickWindowStaging.destroy();
-    this.pickPointStaging.destroy();
-    this.device.destroy();
+    this.winGbuf?.destroy();
+    this.depthTex?.destroy();
+    this.splatAccumTex?.destroy();
+    this.surfelBuf?.destroy();
+    this.frameUniformBuf.destroy();
+    this.cullCountersBuf.destroy();
+    this.countersReadBuf.destroy();
+    this.splatIndirectBuf.destroy();
+    this.splatParamsBuf.destroy();
+    this.queryParamsBuf.destroy();
+    this.queryCandBuf.destroy();
+    this.queryOutBuf.destroy();
+    this.queryCountBuf.destroy();
+    this.queryReadBuf.destroy();
+    this.queryCountReadBuf.destroy();
+    this.pickReadBuf.destroy();
+    this.overlayVertBuf.destroy();
+    this.tsResolveBuf?.destroy();
+    this.tsReadBuf?.destroy();
+    this.tsQuerySet?.destroy();
   }
 }

@@ -52,12 +52,12 @@ export const CANDIDATE = {
 
 export const MACH9_REQUIREMENT_PROOFS: RequirementProof[] = [
   {
-    requirement: 'Render tens of millions of points smoothly in a browser',
+    requirement: 'Render tens to hundreds of millions of points smoothly in a browser',
     category: 'Core Impact',
     headlinerProof:
-      'O(N) counting-sort spatial octree with prime-stride progressive LOD, 6-plane frustum culling, dynamic point-budget allocation (1.5M–10M points), 17-byte/pt compact VBOs, and 8-tap Eye-Dome Lighting (EDL).',
-    scenarioId: 'octree-lod',
-    scenarioLabel: 'Inspect Octree LOD',
+      'Pure WebGPU Schütz HPG 2022 compute rasterizer scaling from Lite (10M) & Air M5 (50M) to M3 Max (150M) and PC Ultra (500M stored 20-bit points across 8 GB sharded VRAM), with 61,035 Morton batches, 4B/8B adaptive precision, Gribb–Hartmann GPU frustum culling, R3 prefix LOD, and Eye-Dome Lighting.',
+    scenarioId: 'overview',
+    scenarioLabel: 'Inspect 500M Engine',
     githubProof: 'weft/loom (GPU-driven multi-draw indirect & frame-budget governor)',
     githubUrl: 'https://github.com/ericrius1/weft',
   },
@@ -65,17 +65,17 @@ export const MACH9_REQUIREMENT_PROOFS: RequirementProof[] = [
     requirement: 'Extend point-cloud renderer and GPU picking system',
     category: 'Core Impact',
     headlinerProof:
-      'Dedicated R32UI 32-bit integer GPU picking FBO executing inside a 17×17 gl.SCISSOR_TEST cursor window (<0.3 ms hover) using uBasePointId + gl_VertexID (0 bytes extra VRAM) with identical clip/slice masks.',
-    scenarioId: 'gpu-picking-snap',
-    scenarioLabel: 'Test 32-bit GPU Pick + Snap',
-    githubProof: 'weft render graph & Algorythmic Explorations GPU pipelines',
+      'Zero-pass 32-bit visibility G-buffer picking (reads a 9×9 pixel window = 2.5 KB directly from winGbuf with zero extra render pass) returning exact 20-bit (~8 µm) world coordinates, octahedral normals, and ASPRS class — plus unified 2D Gaussian Surfel (EWA) rendering from the exact same GPU store.',
+    scenarioId: 'gaussian-surfels',
+    scenarioLabel: 'Switch to 2D Surfels',
+    githubProof: 'weft render graph & 4D Gaussian Splatting viewer',
     githubUrl: 'https://github.com/ericrius1/weft',
   },
   {
     requirement: 'Large-coordinate geospatial rendering without Float32 jitter',
     category: 'Bonus Experience',
     headlinerProof:
-      'Full Float64 NAD83 / UTM Zone 10N anchor (SoMa SF: E 552,418.342 m, N 4,181,624.815 m) with Relative-to-Center (RTC) local Float32 transforms & DF64 splitting — plus a live Naive Float32 jitter comparison toggle.',
+      'Full Float64 NAD83 / UTM Zone 10N anchor (SF Marina: E 548,542.184 m, N 4,183,841.642 m) with camera-relative Float64→Float32 RTC transforms & 20-bit tight-batch quantization (~4–8 µm) — plus a live F32 Jitter toggle exposing raw 25 cm float32 collapse.',
     scenarioId: 'large-coords',
     scenarioLabel: 'Compare Float32 vs RTC',
     githubProof: 'Universe (35 orders of magnitude floating-origin ladder + ?noorigin toggle)',
@@ -85,9 +85,9 @@ export const MACH9_REQUIREMENT_PROOFS: RequirementProof[] = [
     requirement: 'Solve geometry problems: snapping on noisy real-world LiDAR',
     category: 'Core Impact',
     headlinerProof:
-      'Multi-mode CAD snapping: Jacobi 3×3 PCA Surface Denoise projection, Curb/Gutter vertical-step breakline & linear-feature edge snap, active Construction Plane projection, and magnetic CAD vertex/midpoint snap.',
-    scenarioId: 'gpu-picking-snap',
-    scenarioLabel: 'Try PCA Curb Snap',
+      'GPU radius queries (QUERY_WGSL) over 500M stored points feeding Float64 3×3 Jacobi PCA Curb/Gutter vertical-step breakline snapping, linear wire/column snapping, surface denoising, and magnetic CAD vertex snap.',
+    scenarioId: 'viaduct',
+    scenarioLabel: 'Inspect Viaduct & Curbs',
     githubProof: 'Algorythmic Explorations & Universe analytic SDF/geometry kernels',
     githubUrl: 'https://github.com/ericrius1/AlgorythmicExplorations',
   },
@@ -95,29 +95,19 @@ export const MACH9_REQUIREMENT_PROOFS: RequirementProof[] = [
     requirement: 'Construction planes, deviation analysis & planar drafting',
     category: 'Core Impact',
     headlinerProof:
-      '140-iteration RANSAC + least-squares PCA plane solver (reporting inliers, slope %, and RMS residual in mm) + 3-point plane builder, orthonormal CAD grid, camera-align-to-plane, and ±60 mm deviation heatmap.',
+      'GPU-queried 160-iteration RANSAC + least-squares PCA construction plane solver (reporting inliers, slope %, and RMS residual in mm), translucent 3D CAD grid, and live per-pixel ±60 mm deviation heatmap.',
     scenarioId: 'ransac-plane',
     scenarioLabel: 'Run RANSAC Plane Fit',
     githubProof: 'weft/coplanar & Cell analytic cross-section math',
     githubUrl: 'https://github.com/ericrius1/weft',
   },
   {
-    requirement: 'Clipping volumes, cross-section slicing & CAD camera controls',
+    requirement: 'Cross-section slicing, clearances & engineering deliverables',
     category: 'Core Impact',
     headlinerProof:
-      'GPU-side 3D Clipping Box (inside/outside invert), interactive Corridor Cross-Section Slicer with a live 2D elevation profile strip, pivot-on-picked-point orbit, depth-matched pan, and Perspective ↔ Orthographic toggle.',
+      'GPU batch + per-point Cross-Section Slicer with a live 2D elevation profile strip, 3D Distance & 5.8 m Overhead Catenary Clearance inspection, AutoCAD .DXF & .GeoJSON export in EPSG:26910, Surfel-Initialized 3DGS .PLY export, plus drag-and-drop .LAS/.PLY/.XYZ import.',
     scenarioId: 'cross-section',
     scenarioLabel: 'Open Corridor Slicer',
-    githubProof: 'Cell analytic cross-section wedge & Earth planetary camera controller',
-    githubUrl: 'https://www.ericlevin.dev/universe/',
-  },
-  {
-    requirement: 'Engineering deliverables: measurements, clearance & CAD export',
-    category: 'Core Impact',
-    headlinerProof:
-      '3D Polyline drafting on civil CAD layers (CURB_FLOWLINE, CURB_TOP, LANE_CENTER), 3D Distance (dH/dZ/grade%/azimuth), Overhead Catenary Wire Clearance check, Polygon Area, real .DXF & .GeoJSON export, plus drag-and-drop .LAS/.PLY/.XYZ loader.',
-    scenarioId: 'wire-clearance',
-    scenarioLabel: 'Check Wire Clearance',
     githubProof: 'Earth (1.83B Overture building footprints via 866 PMTiles shards)',
     githubUrl: 'https://www.ericlevin.dev/earth/',
   },

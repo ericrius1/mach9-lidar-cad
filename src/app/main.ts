@@ -7,10 +7,11 @@ import {
   SKILLS_GROUPS,
 } from '../data/profileData';
 import { mountLidarWorkbench } from './workbenchUi';
-import { BehindTheScenesModal } from './behindTheScenesModal';
+import { BehindTheScenesModal, type BehindTheScenesTabId } from './behindTheScenesModal';
 import { ExplainerPlayer } from './explainerPlayer';
 import type { ShowcaseScenarioId } from '../engine/workbench';
-import type { GraphicsBackend } from '../engine/rendererTypes';
+import type { HardwareProfileId } from '../engine/profiles';
+import { HARDWARE_PROFILES } from '../engine/profiles';
 
 const app = document.getElementById('app')!;
 
@@ -23,12 +24,12 @@ app.innerHTML = `
         <span class="nav-badge">FOR MACH9 · 3D GRAPHICS</span>
       </a>
       <nav class="nav-links" aria-label="Page sections">
-        <a href="#workbench">Guided Demo</a>
+        <a href="#workbench-mount">Live Engine</a>
         <a href="#letter">Personal Note</a>
         <a href="#resume">Resume</a>
         <a href="#projects">GitHub Portfolio</a>
         <a href="#requirements">Role Fit</a>
-        <button type="button" class="nav-bts" data-open-bts="webgl-vs-webgpu">Behind the Scenes</button>
+        <button type="button" class="nav-bts" data-open-bts="architecture">Behind the Scenes</button>
         <a class="nav-cta" href="./demo.html" target="_blank" rel="noopener">Fullscreen Demo ↗</a>
       </nav>
     </div>
@@ -44,14 +45,14 @@ app.innerHTML = `
               <span class="pulse"></span>
               <span>Personalized Application Showcase · Mach9 — Software Engineer, 3D Graphics (San Francisco · SoMa)</span>
             </div>
-            <h1>Surveyor Engine: <span class="accent">WebGL2 &amp; Pure WebGPU</span> LiDAR-to-CAD</h1>
+            <h1>Surveyor Engine: <span class="accent">Pure WebGPU 500M-Point</span> LiDAR &amp; 2D Surfels</h1>
             <p class="hero-lede-sm">
-              Press <strong>Play Guided Walkthrough</strong> for a 90-second voiceover tour with closed captions &amp; speed control driving the live 3D engine below — or take over the camera, toggle <strong>Pure WebGPU (up to 50M pts)</strong>, and drop in a real <code>.las</code> file.
+              Press <strong>Play Guided Walkthrough</strong> for a 90-second voiceover tour with closed captions &amp; speed control driving the live Pure WebGPU engine below — scaling seamlessly from <strong>Lite (10M)</strong> &amp; <strong>Air M5 (50M)</strong> to <strong>M3 Max (150M)</strong> and <strong>PC Ultra (500M pts)</strong>.
             </p>
           </div>
           <div class="hero-quick-badges">
-            <span class="hq-pill"><strong>50M pts</strong> Pure WebGPU Compute</span>
-            <span class="hq-pill"><strong>&lt;1.5 ms</strong> 32-Bit GPU Picking</span>
+            <span class="hq-pill"><strong>500M pts</strong> Sharded WebGPU Compute</span>
+            <span class="hq-pill"><strong>2D Surfels</strong> Unified EWA + 3DGS PLY</span>
             <span class="hq-pill"><strong>M.S. CS</strong> Univ. of Utah · SF 94117</span>
           </div>
         </div>
@@ -59,19 +60,19 @@ app.innerHTML = `
         <!-- Interactive Explainer Player Bar (Voiceover + Speed + Chapter Scrubber) -->
         <div id="explainer-mount"></div>
 
-        <!-- Live Interactive 3D LiDAR-to-CAD Workbench -->
+        <!-- Live Interactive Pure WebGPU LiDAR-to-CAD Workbench -->
         <div id="workbench-mount"></div>
 
         <!-- 2. PROMINENT ACTION LINKS DIRECTLY BELOW THE EXPLAINER -->
         <div class="demo-links-bar">
           <div class="demo-links-left">
             <span class="demo-links-kicker">EXPLORE THIS PROJECT</span>
-            <p>Zero-framework TypeScript, GLSL ES 3.00 &amp; WGSL Compute — built specifically for Mach9's Digital Surveyor stack.</p>
+            <p>Zero-dependency TypeScript &amp; Pure WebGPU WGSL Compute — Schütz HPG 2022 adaptive precision, 2DGS surfels, and GPU CAD tools built specifically for Mach9.</p>
           </div>
           <div class="demo-links-actions">
             <a class="btn btn-primary" href="./demo.html" target="_blank" rel="noopener">Launch Fullscreen Live Demo ↗</a>
             <a class="btn" href="${CANDIDATE.headlinerRepo}" target="_blank" rel="noopener">GitHub Repo &amp; Technical README ↗</a>
-            <button type="button" class="btn btn-bts" data-open-bts="webgl-vs-webgpu">Behind the Scenes · WebGL2 vs WebGPU &amp; Papers</button>
+            <button type="button" class="btn btn-bts" data-open-bts="architecture">Behind the Scenes · Architecture &amp; Papers</button>
           </div>
         </div>
       </div>
@@ -100,10 +101,10 @@ app.innerHTML = `
             <div class="section-kicker">Personal Note to the Mach9 Engineering Team</div>
             <h2>Hi Alex, Zachary, and the Mach9 Team —</h2>
             <p>
-              When I read your posting for <strong>Software Engineer – 3D Graphics</strong>, it jumped out immediately. Most browser 3D roles are marketing microsites; Digital Surveyor is the exact opposite—a genuine production 3D engine where tens of millions of noisy LiDAR points, millimeter-accurate CAD picking, large-coordinate stability, and fast geometry tools directly save civil engineers and surveyors weeks of work.
+              When I read your posting for <strong>Software Engineer – 3D Graphics</strong>, it jumped out immediately. Most browser 3D roles are marketing microsites; Digital Surveyor is the exact opposite—a genuine production 3D engine where hundreds of millions of noisy LiDAR points, millimeter-accurate CAD picking, large-coordinate stability, and fast geometry tools directly save civil engineers and surveyors weeks of work.
             </p>
             <p>
-              I built this personalized application site—and the live <strong>Surveyor Engine</strong> above—so you wouldn't have to guess how I approach your problem space. Rather than talking abstractly about shaders and 3D math, I wanted you to be able to orbit a SoMa corridor, flip between <strong>WebGL2</strong> and a <strong>Pure WebGPU compute software rasterizer (up to 50M points)</strong>, watch naive Float32 quantization break at Northing 4,181,624 m and vanish under Float64 RTC anchoring, fit a RANSAC plane with a ±60 mm deviation heatmap, snap to curbs via Jacobi PCA, and export a real AutoCAD <code>.dxf</code>.
+              I built this personalized application site—and the live <strong>Pure WebGPU Surveyor Engine</strong> above—so you wouldn't have to guess how I approach your problem space. Rather than talking abstractly about shaders and 3D math, I wanted you to orbit a custom Solarpunk San Francisco viaduct &amp; rotunda plaza backed by up to <strong>500 million genuinely stored 20-bit points (8 GB sharded VRAM on RTX 5090, scaled cleanly across M3 Max 150M, MacBook Air M5 50M, and Lite 10M profiles)</strong>, flip into <strong>2D Gaussian Surfels</strong> over the exact same GPU store, watch naive Float32 quantization collapse at Northing 4,183,841 m and vanish under Float64 RTC anchoring, fit a RANSAC plane with a ±60 mm heatmap, snap curbs via GPU-queried Jacobi PCA, and export AutoCAD <code>.dxf</code> or 3DGS <code>.ply</code>.
             </p>
             <p>
               A little about me: I hold an <strong>M.S. in Computer Science from the University of Utah</strong> (and a B.S. in Neuroscience from WashU), live right here in San Francisco (94117, minutes from SoMa), and have spent the last decade building real-time 3D graphics, shaders, and spatial interaction systems—at <strong>NVIDIA</strong> (interactive GPU demos, SIGGRAPH &amp; O'Reilly AI talks), <strong>High Fidelity</strong> (C++/JS networked 3D worlds), and <strong>TribeXR</strong> (Lead Engineer). Over the past year I've gone all-in on browser engines: writing my own TypeScript WebGPU render-graph engine (<strong>weft &amp; loom</strong>), a whole-planet streaming <strong>Earth</strong> engine (1.83B Overture footprints via 866 PMTiles shards), a 35-order-of-magnitude floating-origin <strong>Universe</strong> renderer, and a browser <strong>4D Gaussian Splatting</strong> viewer.
@@ -256,9 +257,9 @@ app.innerHTML = `
           <div>
             <div class="section-kicker">Job Announcement Alignment</div>
             <h2>Every Mach9 Requirement → Live Proof</h2>
-            <p class="section-sub">Click any button to jump straight into that capability inside the live SoMa workbench above, or open <strong>Behind the Scenes</strong> for diagrams and papers.</p>
+            <p class="section-sub">Click any button to jump straight into that capability inside the live Pure WebGPU engine above, or open <strong>Behind the Scenes</strong> for diagrams and papers.</p>
           </div>
-          <button type="button" class="btn btn-bts" data-open-bts="frustum-octree">Open Technical Deep-Dive &amp; Papers</button>
+          <button type="button" class="btn btn-bts" data-open-bts="frustum-lod">Open Technical Deep-Dive &amp; Papers</button>
         </div>
 
         <div class="matrix-wrap">
@@ -312,38 +313,34 @@ const wbMount = document.getElementById('workbench-mount')!;
 const expMount = document.getElementById('explainer-mount')!;
 let wbRef: ReturnType<typeof mountLidarWorkbench> | null = null;
 const btsModal = new BehindTheScenesModal(() => wbRef);
-(window as any).__btsModal = btsModal;
+(window as unknown as { __btsModal?: BehindTheScenesModal }).__btsModal = btsModal;
 
 const params = new URLSearchParams(window.location.search);
-const preferredBackend = params.get('backend') === 'webgpu' ? ('webgpu' as GraphicsBackend) : undefined;
+const profParam = params.get('profile') as HardwareProfileId | null;
+const initialProfile = profParam && profParam in HARDWARE_PROFILES ? profParam : undefined;
 
 const wb = mountLidarWorkbench({
   container: wbMount,
   fullscreen: false,
-  initialPoints: 2_500_000,
-  preferredBackend,
-  expandHref: './demo.html',
-  onOpenBehindTheScenes: () => btsModal.open('webgl-vs-webgpu'),
+  initialProfile,
+  onOpenBehindTheScenes: () => btsModal.open('architecture'),
 });
 wbRef = wb;
 
-// Mount the narrated interactive explainer player controlling the live workbench!
-const viewportEl = wbMount.querySelector<HTMLElement>('.wb-viewport')!;
+// Mount the narrated interactive explainer player controlling the live Pure WebGPU workbench
+const viewportEl = wbMount.querySelector<HTMLElement>('.wb-shell')!;
 const explainer = new ExplainerPlayer(expMount, viewportEl, wb);
-(window as any).__explainer = explainer;
+(window as unknown as { __explainer?: ExplainerPlayer }).__explainer = explainer;
 
 document.querySelectorAll<HTMLElement>('[data-open-bts]').forEach((el) => {
-  el.addEventListener('click', () => btsModal.open((el.dataset.openBts as any) || 'webgl-vs-webgpu'));
+  el.addEventListener('click', () => btsModal.open((el.dataset.openBts as BehindTheScenesTabId) || 'architecture'));
 });
 
 document.querySelectorAll<HTMLButtonElement>('[data-jump-scenario]').forEach((btn) => {
   btn.addEventListener('click', () => {
     const sc = btn.dataset.jumpScenario as ShowcaseScenarioId;
     explainer.pause();
-    wb.runShowcaseScenario(sc);
+    void wb.runShowcaseScenario(sc);
     document.getElementById('workbench-mount')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-    wbMount.querySelectorAll<HTMLButtonElement>('.wb-chip').forEach((c) => {
-      c.classList.toggle('is-active', c.dataset.scenario === sc);
-    });
   });
 });

@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "Browser-based WebGL2 LiDAR Point-Cloud & CAD Deliverable Workbench + Mach9 Software Engineer (3D Graphics) Application Showcase by Eric Levin",
+  "description": "Pure WebGPU 500M-Point LiDAR & 2D Gaussian Surfel CAD Workbench on @ericrius1/weft — Palace of Fine Arts, San Francisco + Mach9 3D Graphics Showcase by Eric Levin",
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
