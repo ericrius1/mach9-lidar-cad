@@ -136,15 +136,20 @@ export class LidarCadWorkbench {
   private rafId = 0;
   private disposed = false;
 
-  // Pointer interaction state
-  private isDragging = false;
+  // Multi-touch + Desktop OrbitControls state (THREE.OrbitControls parity:
+  // Desktop: LMB orbit, RMB/MMB/Shift+LMB pan, wheel/pinch dolly;
+  // Touch: 1-finger orbit, 2-finger pinch dolly + 2-finger drag pan!)
+  private activePointers = new Map<number, { x: number; y: number; pointerType: string }>();
   private dragButton = 0;
   private dragStartX = 0;
   private dragStartY = 0;
-  private lastMouseX = 0;
-  private lastMouseY = 0;
   private dragMoved = false;
   private dragPivot: Vec3 | null = null;
+  private prevPinchDist = 0;
+  private prevPinchMidX = 0;
+  private prevPinchMidY = 0;
+  private velYaw = 0;
+  private velPitch = 0;
   private lastHoverPickAt = 0;
   private lastNotifyAt = 0;
 
@@ -256,6 +261,12 @@ export class LidarCadWorkbench {
   private startLoop(): void {
     const frame = () => {
       if (this.disposed) return;
+      // Smooth OrbitControls-style inertial damping after pointer/touch release
+      if (this.activePointers.size === 0 && (Math.abs(this.velYaw) > 1e-4 || Math.abs(this.velPitch) > 1e-4)) {
+        this.camera.orbitAround(this.velYaw, this.velPitch, null);
+        this.velYaw *= 0.86;
+        this.velPitch *= 0.86;
+      }
       if (this.renderer) {
         this.telemetry = this.renderer.render(
           this.camera,
@@ -373,25 +384,33 @@ export class LidarCadWorkbench {
 
   setCameraPreset(preset: CameraPresetId): void {
     this.camera.projection = 'perspective';
+    // Pull back gracefully on portrait phones (aspect < 0.85) so the entire bridge & rotunda stay in frame!
+    const w = this.canvas.clientWidth || window.innerWidth || 1280;
+    const h = this.canvas.clientHeight || window.innerHeight || 720;
+    const aspect = w / Math.max(1, h);
+    const portraitScale = aspect < 0.85 ? Math.min(1.65, 1.0 / Math.max(0.55, aspect)) : 1.0;
+
     if (preset === 'overview') {
       // Hero postcard composition: full 50m suspension bridge tower + sweeping cables + glowing Rotunda & mirror lagoon!
       this.camera.target = [-2, 18, 16];
       this.camera.yaw = -2.14;
       this.camera.pitch = 0.19;
-      this.camera.distance = 104;
+      this.camera.distance = 104 * portraitScale;
     } else if (preset === 'viaduct') {
       // Close civil-survey view of twin bridge pylons, overhead catenary wires, 15cm curbs & crowned roadway
       this.camera.target = [-8, -2, 6];
       this.camera.yaw = -2.48;
       this.camera.pitch = 0.18;
-      this.camera.distance = 42;
+      this.camera.distance = 42 * portraitScale;
     } else if (preset === 'rotunda') {
       // Unobstructed hero view from directly across the Mirror Reflecting Lagoon gazing up at the fluted columns & 39.5m dome!
       this.camera.target = [0, 56, 19];
       this.camera.yaw = -1.52;
       this.camera.pitch = 0.12;
-      this.camera.distance = 39;
+      this.camera.distance = 39 * portraitScale;
     }
+    this.velYaw = 0;
+    this.velPitch = 0;
     this.notify(true);
   }
 
@@ -569,21 +588,41 @@ export class LidarCadWorkbench {
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
-  // ---- Pointer & Keyboard Input ----
+  // ---- Pointer & Multi-Touch OrbitControls (THREE.OrbitControls parity!) ----
 
   private attachPointerHandlers(): void {
     this.canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+    // Prevent iOS Safari native pinch-zoom / scroll hijack inside the 3D canvas
+    this.canvas.addEventListener('touchstart', (e) => e.preventDefault(), { passive: false });
+    this.canvas.addEventListener('touchmove', (e) => e.preventDefault(), { passive: false });
+
+    const syncPinchState = () => {
+      if (this.activePointers.size >= 2) {
+        const pts = Array.from(this.activePointers.values());
+        this.prevPinchDist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+        this.prevPinchMidX = (pts[0].x + pts[1].x) * 0.5;
+        this.prevPinchMidY = (pts[0].y + pts[1].y) * 0.5;
+      }
+    };
 
     this.canvas.addEventListener('pointerdown', (e) => {
-      this.canvas.setPointerCapture(e.pointerId);
-      this.isDragging = true;
-      this.dragButton = e.button;
-      this.dragStartX = e.clientX;
-      this.dragStartY = e.clientY;
-      this.lastMouseX = e.clientX;
-      this.lastMouseY = e.clientY;
-      this.dragMoved = false;
-      this.dragPivot = this.hoverSnap?.position ?? null;
+      try { this.canvas.setPointerCapture(e.pointerId); } catch {}
+      this.activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY, pointerType: e.pointerType });
+      this.velYaw = 0;
+      this.velPitch = 0;
+
+      if (this.activePointers.size === 1) {
+        this.dragButton = e.button;
+        this.dragStartX = e.clientX;
+        this.dragStartY = e.clientY;
+        this.dragMoved = false;
+        this.dragPivot = this.hoverSnap?.position ?? null;
+      } else {
+        // Multi-touch gesture (2 fingers: pinch dolly + 2-finger pan)
+        this.dragMoved = true;
+        this.dragPivot = null;
+        syncPinchState();
+      }
     });
 
     this.canvas.addEventListener('pointermove', (e) => {
@@ -591,49 +630,99 @@ export class LidarCadWorkbench {
       const ox = e.clientX - rect.left;
       const oy = e.clientY - rect.top;
 
-      if (this.isDragging) {
-        const dx = e.clientX - this.lastMouseX;
-        const dy = e.clientY - this.lastMouseY;
+      const prev = this.activePointers.get(e.pointerId);
+      if (prev) {
+        const dx = e.clientX - prev.x;
+        const dy = e.clientY - prev.y;
+        prev.x = e.clientX;
+        prev.y = e.clientY;
+
+        if (this.activePointers.size >= 2) {
+          // THREE.OrbitControls TOUCH.DOLLY_PAN: simultaneous 2-finger pinch dolly + 2-finger pan!
+          const pts = Array.from(this.activePointers.values());
+          const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+          const midX = (pts[0].x + pts[1].x) * 0.5;
+          const midY = (pts[0].y + pts[1].y) * 0.5;
+
+          if (this.prevPinchDist > 4 && dist > 4) {
+            const ratio = this.prevPinchDist / dist;
+            this.camera.distance = Math.max(1.2, Math.min(280, this.camera.distance * ratio));
+          }
+          const panDx = midX - this.prevPinchMidX;
+          const panDy = midY - this.prevPinchMidY;
+          if (Math.abs(panDx) + Math.abs(panDy) > 0.2) {
+            this.camera.pan(panDx, panDy, rect.height, null);
+          }
+          this.prevPinchDist = dist;
+          this.prevPinchMidX = midX;
+          this.prevPinchMidY = midY;
+          this.dragMoved = true;
+          return;
+        }
+
+        // Single-pointer drag: LMB / 1-finger = Orbit, RMB / MMB / Shift+LMB = Pan
         if (Math.hypot(e.clientX - this.dragStartX, e.clientY - this.dragStartY) > 4) {
           this.dragMoved = true;
         }
-        this.lastMouseX = e.clientX;
-        this.lastMouseY = e.clientY;
-
         if (this.dragButton === 2 || e.shiftKey || this.dragButton === 1) {
           this.camera.pan(dx, dy, rect.height, this.dragPivot ?? undefined);
         } else {
           this.camera.orbitAround(dx, dy, this.dragPivot);
+          this.velYaw = dx * 0.72;
+          this.velPitch = dy * 0.72;
         }
         return;
       }
 
-      // Throttled zero-pass GPU hover pick (~10 Hz)
-      const now = performance.now();
-      if (now - this.lastHoverPickAt > 95 && this.renderer && !this.telemetry.isGenerating) {
-        this.lastHoverPickAt = now;
-        void this.performHoverPick(ox, oy);
+      // Desktop hover pick (~10 Hz, mouse only so touch never triggers accidental hover work)
+      if (e.pointerType === 'mouse') {
+        const now = performance.now();
+        if (now - this.lastHoverPickAt > 95 && this.renderer && !this.telemetry.isGenerating) {
+          this.lastHoverPickAt = now;
+          void this.performHoverPick(ox, oy);
+        }
       }
     });
 
-    this.canvas.addEventListener('pointerup', (e) => {
-      const wasClick = this.isDragging && !this.dragMoved && this.dragButton === 0;
-      this.isDragging = false;
-      this.dragPivot = null;
+    const onPointerEnd = (e: PointerEvent) => {
+      const wasSingleClick =
+        this.activePointers.size === 1 &&
+        !this.dragMoved &&
+        (this.dragButton === 0 || e.pointerType === 'touch');
+
+      this.activePointers.delete(e.pointerId);
       if (this.canvas.hasPointerCapture(e.pointerId)) {
         this.canvas.releasePointerCapture(e.pointerId);
       }
-      if (wasClick) {
+
+      if (this.activePointers.size >= 2) {
+        syncPinchState();
+      } else if (this.activePointers.size === 1) {
+        // Smooth handoff when lifting one finger of a 2-finger gesture
+        this.dragMoved = true;
+        this.dragPivot = null;
+        this.velYaw = 0;
+        this.velPitch = 0;
+      } else {
+        this.dragPivot = null;
+      }
+
+      if (wasSingleClick) {
         const rect = this.canvas.getBoundingClientRect();
         void this.handleCanvasClick(e.clientX - rect.left, e.clientY - rect.top);
       }
-    });
+    };
+
+    this.canvas.addEventListener('pointerup', onPointerEnd);
+    this.canvas.addEventListener('pointercancel', onPointerEnd);
 
     this.canvas.addEventListener(
       'wheel',
       (e) => {
         e.preventDefault();
-        this.camera.zoom(e.deltaY, this.hoverSnap?.position ?? null);
+        // Smooth dolly for both mouse wheel & trackpad pinch (ctrlKey)
+        const scale = e.ctrlKey ? 2.6 : 1.0;
+        this.camera.zoom(e.deltaY * scale, this.hoverSnap?.position ?? null);
       },
       { passive: false },
     );

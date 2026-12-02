@@ -69,6 +69,7 @@ export function mountLidarWorkbench(opts: MountWorkbenchOptions): LidarCadWorkbe
         </div>
 
         <div class="wb-bar-group wb-actions-group">
+          <button type="button" class="wb-pill wb-mobile-tools-btn" data-action="toggle-dock">Tools ☰</button>
           <button type="button" class="wb-pill wb-pill-accent" data-action="behind-the-scenes">Behind the Scenes</button>
           <div class="wb-export-menu">
             <button type="button" class="wb-pill" data-action="toggle-export">Export / Load ▾</button>
@@ -180,6 +181,16 @@ export function mountLidarWorkbench(opts: MountWorkbenchOptions): LidarCadWorkbe
   const jitterBtn = container.querySelector<HTMLButtonElement>('[data-toggle="jitter"]')!;
   const viewBtns = Array.from(container.querySelectorAll<HTMLButtonElement>('[data-view]'));
   const btsBtn = container.querySelector<HTMLButtonElement>('[data-action="behind-the-scenes"]')!;
+  const dockEl = container.querySelector<HTMLElement>('.wb-dock')!;
+  const dockToggleBtn = container.querySelector<HTMLButtonElement>('[data-action="toggle-dock"]')!;
+  // Start with tool dock collapsed on narrow mobile screens so the touch viewport stays wide open!
+  if (window.innerWidth <= 760) {
+    dockEl.classList.add('is-collapsed');
+  }
+  dockToggleBtn.addEventListener('click', () => {
+    dockEl.classList.toggle('is-collapsed');
+    dockToggleBtn.classList.toggle('active', !dockEl.classList.contains('is-collapsed'));
+  });
   const exportToggle = container.querySelector<HTMLButtonElement>('[data-action="toggle-export"]')!;
   const exportDropdown = container.querySelector<HTMLDivElement>('[data-export-dropdown]')!;
   const fileInput = container.querySelector<HTMLInputElement>('[data-file-input]')!;

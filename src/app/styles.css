@@ -20,7 +20,7 @@
 
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
-html { scroll-behavior: smooth; }
+html { scroll-behavior: smooth; overflow-x: clip; max-width: 100%; }
 body {
   margin: 0;
   background: var(--bg);
@@ -28,6 +28,8 @@ body {
   font-family: var(--font-sans);
   line-height: 1.55;
   -webkit-font-smoothing: antialiased;
+  overflow-x: clip;
+  max-width: 100%;
 }
 body.demo-body {
   overflow: hidden;
@@ -2394,4 +2396,87 @@ a:hover { text-decoration: underline; }
 }
 .bts-paper-card h4 { margin: 0 0 6px; font-size: 13.5px; color: #f8fafc; }
 .bts-paper-card p { margin: 0; font-size: 12px; color: #94a3b8; line-height: 1.45; }
+
+/* Mobile-first responsive adjustments (390px iPhone portrait -> tablet) */
+.wb-mobile-tools-btn { display: none; }
+
+@media (max-width: 1080px) {
+  .wb-topbar {
+    flex-wrap: wrap;
+    row-gap: 6px;
+    padding: 6px 8px;
+  }
+  .wb-bar-group {
+    flex-wrap: wrap;
+  }
+  .wb-dock {
+    top: 106px;
+  }
+}
+
+@media (max-width: 760px) {
+  .container { padding: 0 12px; }
+  .nav-inner { padding: 10px 12px; }
+  .nav-links { display: none; }
+  .wb-shell {
+    height: 76vh;
+    min-height: 480px;
+    border-radius: 12px;
+  }
+  .wb-topbar {
+    top: 8px;
+    left: 8px;
+    right: 8px;
+    padding: 6px 7px;
+    gap: 5px;
+  }
+  .wb-pill, .wb-select {
+    font-size: 10px;
+    padding: 4px 7px;
+  }
+  .wb-mobile-tools-btn {
+    display: inline-flex;
+  }
+  .wb-dock {
+    top: 118px;
+    left: 8px;
+    width: 104px;
+    transition: transform 0.16s ease, opacity 0.16s ease;
+  }
+  .wb-dock.is-collapsed {
+    transform: translateX(-124px);
+    opacity: 0;
+    pointer-events: none;
+  }
+  .wb-telemetry-bar {
+    bottom: 8px;
+    left: 8px;
+    right: 8px;
+    padding: 5px 8px;
+    font-size: 10px;
+    gap: 4px;
+  }
+  .wb-tel-coords {
+    max-width: 100%;
+    font-size: 9.5px;
+  }
+  .exp-bar {
+    padding: 8px;
+  }
+  .exp-chapters {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    width: 100%;
+  }
+  .exp-ch-btn {
+    text-align: center;
+    font-size: 10px;
+  }
+  .exp-caption-overlay {
+    width: calc(100% - 20px);
+    bottom: 66px;
+    padding: 9px 12px;
+  }
+}
+
 

@@ -111,17 +111,22 @@ export function detectHardwareProfile(adapter: GPUAdapter): DetectedGpuInfo {
   const isAppleProOrSilicon =
     /apple/.test(combined) || (typeof navigator !== 'undefined' && /Macintosh/.test(navigator.userAgent));
 
-  const isLowTier =
-    /intel|llvmpipe|swiftshader|basic render|adreno|mali|powervr/.test(combined) ||
-    maxStorageBufferBindingSize < 256 * 1024 * 1024 ||
-    (typeof navigator !== 'undefined' && /Android|iPhone|iPad|Mobile/i.test(navigator.userAgent));
+  const ua = typeof navigator !== 'undefined' ? navigator.userAgent : '';
+  const isMobileTouch =
+    /Android|iPhone|iPad|iPod|Mobile/i.test(ua) ||
+    (typeof navigator !== 'undefined' && navigator.maxTouchPoints > 1 && typeof window !== 'undefined' && Math.min(window.screen.width, window.screen.height) <= 920);
 
-  if (isFlagshipDesktop) {
+  const isLowTier =
+    isMobileTouch ||
+    /intel|llvmpipe|swiftshader|basic render|adreno|mali|powervr/.test(combined) ||
+    maxStorageBufferBindingSize < 256 * 1024 * 1024;
+
+  if (isLowTier) {
+    recommendedProfile = 'lite';
+  } else if (isFlagshipDesktop) {
     recommendedProfile = 'pc-ultra';
   } else if (isAppleMaxOrUltra) {
     recommendedProfile = 'm3-max';
-  } else if (isLowTier) {
-    recommendedProfile = 'lite';
   } else if (isAppleProOrSilicon) {
     // On macOS, Safari/Chrome often hides exact chip variant ("Apple GPU"):
     // use logical core count heuristic (M3 Max has 14-16 cores; M5 Air has 8-10 cores)
