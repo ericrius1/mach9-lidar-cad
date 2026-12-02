@@ -30,6 +30,7 @@ const CAMERA_PRESETS: Array<{ id: CameraPresetId; label: string }> = [
 ];
 
 function fmtPts(n: number): string {
+  if (n >= 1_000_000_000) return `${(n / 1_000_000_000).toFixed(2)}B`;
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(n >= 100_000_000 ? 0 : 1)}M`;
   if (n >= 1_000) return `${(n / 1_000).toFixed(0)}K`;
   return String(n);
@@ -388,11 +389,12 @@ export function mountLidarWorkbench(opts: MountWorkbenchOptions): LidarCadWorkbe
     const drawnStr = snap.config.renderStyle === 'surfels'
       ? `${fmtPts(t.surfelCount)} 2D surfels`
       : `${fmtPts(t.drawnPoints)} drawn (${t.lodEnabled ? 'LOD' : 'Brute'})`;
-    const precStr = t.visibleBatches > 0 ? ` · ${t.visibleBatches.toLocaleString()}/${t.totalBatches.toLocaleString()} batches` : '';
+    const hizStr = t.hizEnabled && t.hizCulledBatches > 0 ? ` · Hi-Z -${t.hizCulledBatches.toLocaleString()}` : '';
+    const sgStr = t.hasSubgroups ? ' · Subgroups' : '';
     telMetrics.innerHTML = `
-      <span class="wb-badge-gpu">Pure WebGPU</span>
-      <span><strong>${fmtPts(t.totalPoints)}</strong> stored (${fmtVram(t.vramMb)})</span>
-      <span>· ${drawnStr}${precStr}</span>
+      <span class="wb-badge-gpu">Pure WebGPU${sgStr}</span>
+      <span><strong>${fmtPts(t.totalPoints)}</strong> stored (${fmtVram(t.vramMb)} · ${t.bytesPerPoint} B/pt)</span>
+      <span>· ${drawnStr}${hizStr}</span>
       <span>· <strong>${Math.round(t.fps)} FPS</strong> (${gpuStr})</span>
     `;
 

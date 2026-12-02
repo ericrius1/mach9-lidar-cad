@@ -771,14 +771,38 @@ export function compileSceneBatches(
 
     const classAndMat = (p.asprsClass & 0xff) | ((p.matId & 0xff) << 8) | ((p.primType & 0xff) << 16);
 
+    // Spatial sub-batch tiling along the longest horizontal axis for planar/linear primitives!
+    // Keeps each batch AABB tight (~0.5-3 m) for 2-4 mm precision even in 8 B/pt (10-bit) mode AND tighter Hi-Z occlusion!
+    const canTileX =
+      nSub > 1 &&
+      (p.primType === PRIM.ROAD_CROWN ||
+        p.primType === PRIM.CURB_SEGMENT ||
+        p.primType === PRIM.WALKWAY_SLAB ||
+        (p.primType === PRIM.STEPPED_TERRACE && p.p1[2] < 0.5));
+
     for (let s = 0; s < nSub; s++) {
+      let bMin: Vec3 = p.min;
+      let bMax: Vec3 = p.max;
+      if (canTileX) {
+        const xSpan = p.max[0] - p.min[0];
+        const t0 = s / nSub;
+        const t1 = (s + 1) / nSub;
+        bMin = [p.min[0] + xSpan * t0 - 0.02, p.min[1], p.min[2]];
+        bMax = [p.min[0] + xSpan * t1 + 0.02, p.max[1], p.max[2]];
+      }
+      const bcx = (bMin[0] + bMax[0]) * 0.5;
+      const bcy = (bMin[1] + bMax[1]) * 0.5;
+      const bcz = (bMin[2] + bMax[2]) * 0.5;
+      const subMorton = canTileX
+        ? morton3D((bcx - sceneMin[0]) * invSpan[0], (bcy - sceneMin[1]) * invSpan[1], (bcz - sceneMin[2]) * invSpan[2])
+        : mCode;
       rawBatches.push({
         primIndex: i,
         subIndex: s,
         subCount: nSub,
-        min: p.min,
-        max: p.max,
-        morton: mCode,
+        min: bMin,
+        max: bMax,
+        morton: subMorton,
         spacing,
         classAndMat,
       });

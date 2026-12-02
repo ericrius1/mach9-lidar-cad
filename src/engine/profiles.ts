@@ -1,4 +1,4 @@
-export type HardwareProfileId = 'lite' | 'air-m5' | 'm3-max' | 'pc-ultra';
+export type HardwareProfileId = 'lite' | 'air-m5' | 'm3-max' | 'pc-ultra' | 'pc-titan';
 
 export interface HardwareProfile {
   id: HardwareProfileId;
@@ -7,6 +7,8 @@ export interface HardwareProfile {
   deviceTag: string;
   targetPoints: number;
   fallbackPoints: number;
+  /** 12 B/pt = Phi(4B) + Plo(4B) + AN(4B) (20-bit ~8 µm); 8 B/pt = Phi(4B) + AN(4B) (10-bit tight batch ~2-5 mm) */
+  bytesPerPoint: 8 | 12;
   maxSurfels: number;
   estimatedVramGb: number;
   lodDensity: number;
@@ -14,22 +16,22 @@ export interface HardwareProfile {
   description: string;
 }
 
-export const BATCH_SIZE = 8192; // 1 << 13 points per batch (61,035 batches at 500M < 65,535 dispatch limit)
-export const BYTES_PER_POINT = 16; // 4 x 4-byte SoA streams: Phi (4B) + Plo (4B) + A (4B) + N (4B)
+export const BATCH_SIZE = 8192; // 1 << 13 points per batch
 
 export const HARDWARE_PROFILES: Record<HardwareProfileId, HardwareProfile> = {
   lite: {
     id: 'lite',
     label: 'Lite · 10M pts',
     shortLabel: 'Lite 10M',
-    deviceTag: 'Integrated / Mobile WebGPU',
+    deviceTag: 'Phone / Integrated WebGPU',
     targetPoints: 10_000_000,
     fallbackPoints: 5_000_000,
+    bytesPerPoint: 12,
     maxSurfels: 220_000,
-    estimatedVramGb: 0.16,
+    estimatedVramGb: 0.12,
     lodDensity: 0.85,
     highQualityLagoon: false,
-    description: '10M stored 20-bit points (160 MB VRAM) — runs smoothly on lower-tier laptops, tablets & integrated GPUs.',
+    description: '10M stored 20-bit points (115 MB VRAM, 12 B/pt) — smooth on phones, tablets & integrated GPUs.',
   },
   'air-m5': {
     id: 'air-m5',
@@ -38,11 +40,12 @@ export const HARDWARE_PROFILES: Record<HardwareProfileId, HardwareProfile> = {
     deviceTag: 'MacBook Air M5 (Balanced)',
     targetPoints: 50_000_000,
     fallbackPoints: 25_000_000,
+    bytesPerPoint: 12,
     maxSurfels: 650_000,
-    estimatedVramGb: 0.80,
+    estimatedVramGb: 0.57,
     lodDensity: 1.15,
     highQualityLagoon: false,
-    description: '50M stored 20-bit points (800 MB unified memory) — tuned for MacBook Air M5 & thin-and-light WebGPU laptops.',
+    description: '50M stored 20-bit points (572 MB unified memory, 12 B/pt) — tuned for MacBook Air M5 & thin laptops.',
   },
   'm3-max': {
     id: 'm3-max',
@@ -51,28 +54,44 @@ export const HARDWARE_PROFILES: Record<HardwareProfileId, HardwareProfile> = {
     deviceTag: 'MacBook Pro M3 Max (High)',
     targetPoints: 150_000_000,
     fallbackPoints: 100_000_000,
+    bytesPerPoint: 12,
     maxSurfels: 1_500_000,
-    estimatedVramGb: 2.40,
+    estimatedVramGb: 1.72,
     lodDensity: 1.45,
     highQualityLagoon: true,
-    description: '150M stored 20-bit points (2.4 GB unified memory) — high-bandwidth Apple Silicon Pro/Max & workstation tier.',
+    description: '150M stored 20-bit points (1.68 GiB unified memory, 12 B/pt) — Apple Silicon Pro/Max & workstation tier.',
   },
   'pc-ultra': {
     id: 'pc-ultra',
     label: 'PC Ultra · 500M pts',
-    shortLabel: 'PC Ultra 500M',
-    deviceTag: 'Desktop RTX 5090 / Ultra',
+    shortLabel: 'Ultra 500M',
+    deviceTag: 'Desktop RTX 5090 / 4090',
     targetPoints: 500_000_000,
     fallbackPoints: 250_000_000,
+    bytesPerPoint: 12,
     maxSurfels: 3_000_000,
-    estimatedVramGb: 8.00,
+    estimatedVramGb: 5.60,
     lodDensity: 1.75,
     highQualityLagoon: true,
-    description: '500M stored 20-bit points (8.0 GB sharded VRAM, 61,035 batches) — flagship discrete GPU showcase.',
+    description: '500M stored 20-bit points (5.59 GiB VRAM, 12 B/pt, 61,035 batches) — fast desktop default with sub-10 µm precision.',
+  },
+  'pc-titan': {
+    id: 'pc-titan',
+    label: 'Titan · 2.0B pts',
+    shortLabel: 'Titan 2.0B',
+    deviceTag: 'RTX 5090 (32 GB VRAM · 8 B/pt)',
+    targetPoints: 2_000_000_000,
+    fallbackPoints: 1_000_000_000,
+    bytesPerPoint: 8,
+    maxSurfels: 3_500_000,
+    estimatedVramGb: 14.90,
+    lodDensity: 1.85,
+    highQualityLagoon: true,
+    description: '2.0 BILLION genuinely resident points (14.9 GiB VRAM, 8 B/pt compressed SoA, 244,140 batches, 15 shards) — flagship RTX 5090 stress tier.',
   },
 };
 
-export const PROFILE_ORDER: HardwareProfileId[] = ['lite', 'air-m5', 'm3-max', 'pc-ultra'];
+export const PROFILE_ORDER: HardwareProfileId[] = ['lite', 'air-m5', 'm3-max', 'pc-ultra', 'pc-titan'];
 
 export interface DetectedGpuInfo {
   vendor: string;
@@ -83,6 +102,7 @@ export interface DetectedGpuInfo {
   maxBufferSize: number;
   maxStorageBufferBindingSize: number;
   hasTimestampQuery: boolean;
+  hasSubgroups: boolean;
   recommendedProfile: HardwareProfileId;
 }
 
@@ -97,24 +117,25 @@ export function detectHardwareProfile(adapter: GPUAdapter): DetectedGpuInfo {
   const maxBufferSize = adapter.limits.maxBufferSize;
   const maxStorageBufferBindingSize = adapter.limits.maxStorageBufferBindingSize;
   const hasTimestampQuery = adapter.features.has('timestamp-query');
+  const hasSubgroups = adapter.features.has('subgroups' as GPUFeatureName);
 
   let recommendedProfile: HardwareProfileId = 'air-m5';
 
-  // Detect flagship desktop discrete GPUs (RTX 5090 / 4090 / 5080 / 4080 / 3090 / RX 7900 / Radeon Pro)
   const isFlagshipDesktop =
     /5090|4090|5080|4080|3090|7900|a6000|rtx 6000|l40|blackwell|ada lovelace/.test(combined) ||
     (vendor.includes('nvidia') && maxBufferSize >= 2_000_000_000);
 
-  const isAppleMaxOrUltra =
-    /apple/.test(combined) && /max|ultra/.test(combined);
-
+  const isAppleMaxOrUltra = /apple/.test(combined) && /max|ultra/.test(combined);
   const isAppleProOrSilicon =
     /apple/.test(combined) || (typeof navigator !== 'undefined' && /Macintosh/.test(navigator.userAgent));
 
   const ua = typeof navigator !== 'undefined' ? navigator.userAgent : '';
   const isMobileTouch =
     /Android|iPhone|iPad|iPod|Mobile/i.test(ua) ||
-    (typeof navigator !== 'undefined' && navigator.maxTouchPoints > 1 && typeof window !== 'undefined' && Math.min(window.screen.width, window.screen.height) <= 920);
+    (typeof navigator !== 'undefined' &&
+      navigator.maxTouchPoints > 1 &&
+      typeof window !== 'undefined' &&
+      Math.min(window.screen.width, window.screen.height) <= 920);
 
   const isLowTier =
     isMobileTouch ||
@@ -128,16 +149,16 @@ export function detectHardwareProfile(adapter: GPUAdapter): DetectedGpuInfo {
   } else if (isAppleMaxOrUltra) {
     recommendedProfile = 'm3-max';
   } else if (isAppleProOrSilicon) {
-    // On macOS, Safari/Chrome often hides exact chip variant ("Apple GPU"):
-    // use logical core count heuristic (M3 Max has 14-16 cores; M5 Air has 8-10 cores)
     const cores = typeof navigator !== 'undefined' ? (navigator.hardwareConcurrency || 8) : 8;
     recommendedProfile = cores >= 14 ? 'm3-max' : 'air-m5';
   } else if (vendor.includes('nvidia') || vendor.includes('amd')) {
     recommendedProfile = maxBufferSize >= 1_000_000_000 ? 'm3-max' : 'air-m5';
   }
 
-  // Build readable GPU label
-  const prettyDesc = info?.description || info?.device || (info?.vendor ? `${info.vendor} ${info.architecture || 'GPU'}` : 'WebGPU Adapter');
+  const prettyDesc =
+    info?.description ||
+    info?.device ||
+    (info?.vendor ? `${info.vendor} ${info.architecture || 'GPU'}` : 'WebGPU Adapter');
 
   return {
     vendor: info?.vendor ?? 'unknown',
@@ -148,12 +169,13 @@ export function detectHardwareProfile(adapter: GPUAdapter): DetectedGpuInfo {
     maxBufferSize,
     maxStorageBufferBindingSize,
     hasTimestampQuery,
+    hasSubgroups,
     recommendedProfile,
   };
 }
 
 /**
- * Safely tests whether the GPU can allocate `totalBytes` across sharded buffers without crashing the device,
+ * Safely probes whether the GPU can allocate `totalBytes` across sharded buffers without crashing,
  * using WebGPU's `out-of-memory` error scope.
  */
 export async function probeVramAllocation(

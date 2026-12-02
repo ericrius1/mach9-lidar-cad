@@ -16,10 +16,23 @@ export const ASPRS_CLASS = {
   GROUND: 2,
   VEGETATION: 5,
   BUILDING: 6,
-  WIRE: 14,
   ROAD: 11,
+  WIRE: 14,
   CURB: 17,
 } as const;
+
+/** Compact 3-bit index <-> ASPRS class LUT for 8 B/pt & 12 B/pt packed AN stream */
+export const CLASS_INDEX_TO_ASPRS = [1, 2, 5, 6, 11, 14, 17, 1] as const;
+
+export function asprsToClassIndex(cls: number): number {
+  if (cls === 2) return 1;
+  if (cls === 5) return 2;
+  if (cls === 6) return 3;
+  if (cls === 11) return 4;
+  if (cls === 14) return 5;
+  if (cls === 17) return 6;
+  return 0;
+}
 
 export const ASPRS_CLASS_LABELS: Record<number, string> = {
   1: 'Unclassified / Landmark',
@@ -37,6 +50,7 @@ export interface RenderConfig {
   edlEnabled: boolean;
   edlStrength: number;
   lodEnabled: boolean;
+  hizEnabled: boolean;
   holeFillEnabled: boolean;
   simulateFloat32Jitter: boolean;
   utmOrigin: Vec3;
@@ -53,13 +67,17 @@ export interface FrameTelemetry {
   profileLabel: string;
   gpuName: string;
   renderStyle: RenderStyle;
+  bytesPerPoint: number;
+  hasSubgroups: boolean;
+  hizEnabled: boolean;
   fps: number;
   frameMs: number;
-  gpuPassMs: number; // Real GPU timestamp query ms when supported, else -1
+  gpuPassMs: number;
   lastPickMs: number;
   totalPoints: number;
   drawnPoints: number;
   visibleBatches: number;
+  hizCulledBatches: number;
   totalBatches: number;
   farBatches: number;
   nearBatches: number;
@@ -69,7 +87,7 @@ export interface FrameTelemetry {
   lodEnabled: boolean;
   genMs: number;
   isGenerating: boolean;
-  genProgress: number; // 0..1
+  genProgress: number;
 }
 
 export interface PickHit {
@@ -83,7 +101,7 @@ export interface PickHit {
 }
 
 export interface GpuPointSample {
-  xyz: number[]; // flat [x0,y0,z0, ...]
+  xyz: number[];
   normals: number[];
   classes: number[];
   intensities: number[];

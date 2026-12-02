@@ -81,6 +81,7 @@ export class LidarCadWorkbench {
     edlEnabled: true,
     edlStrength: 0.72,
     lodEnabled: true,
+    hizEnabled: true,
     holeFillEnabled: true,
     simulateFloat32Jitter: false,
     utmOrigin: [MARINA_SURVEY_ORIGIN.easting, MARINA_SURVEY_ORIGIN.northing, MARINA_SURVEY_ORIGIN.elevation],
@@ -113,6 +114,9 @@ export class LidarCadWorkbench {
     profileLabel: 'Booting...',
     gpuName: 'WebGPU',
     renderStyle: 'points',
+    bytesPerPoint: 12,
+    hasSubgroups: false,
+    hizEnabled: true,
     fps: 60,
     frameMs: 16.6,
     gpuPassMs: -1,
@@ -120,6 +124,7 @@ export class LidarCadWorkbench {
     totalPoints: 0,
     drawnPoints: 0,
     visibleBatches: 0,
+    hizCulledBatches: 0,
     totalBatches: 0,
     farBatches: 0,
     nearBatches: 0,
@@ -290,7 +295,7 @@ export class LidarCadWorkbench {
     const prof = HARDWARE_PROFILES[profileId];
     this.loadingProgress = 0.02;
     this.loadingLabel = `Materializing ${prof.shortLabel}...`;
-    this.statusMessage = `Allocating sharded 16 B/pt SoA buffers for ${prof.label}...`;
+    this.statusMessage = `Allocating sharded ${prof.bytesPerPoint} B/pt SoA buffers for ${prof.label}...`;
     this.notify(true);
 
     const res = await this.renderer.loadProfile(profileId, (frac, text) => {
@@ -301,7 +306,8 @@ export class LidarCadWorkbench {
 
     this.loadingProgress = 1;
     this.loadingLabel = '';
-    this.statusMessage = `${(res.totalPoints / 1e6).toFixed(1)}M stored points (${(res.vramMb / 1024).toFixed(2)} GB VRAM, ${res.shardCount} shard${res.shardCount > 1 ? 's' : ''}) materialized on GPU in ${res.genMs.toFixed(0)} ms.`;
+    const ptsText = res.totalPoints >= 1e9 ? `${(res.totalPoints / 1e9).toFixed(2)}B` : `${(res.totalPoints / 1e6).toFixed(1)}M`;
+    this.statusMessage = `${ptsText} stored points (${(res.vramMb / 1024).toFixed(2)} GiB VRAM, ${prof.bytesPerPoint} B/pt, ${res.shardCount} shard${res.shardCount > 1 ? 's' : ''}) materialized on GPU in ${res.genMs.toFixed(0)} ms.`;
     if (this.config.sliceEnabled) {
       void this.refreshCrossSectionProfile();
     }
@@ -364,6 +370,14 @@ export class LidarCadWorkbench {
     this.notify(true);
   }
 
+  setHizEnabled(enabled: boolean): void {
+    this.config.hizEnabled = enabled;
+    this.statusMessage = enabled
+      ? '2-Level Conservative MIN Hi-Z Occlusion Culling ON (4x4 -> 16x16 pyramid).'
+      : 'Hi-Z Occlusion Culling OFF (frustum + slice culling only).';
+    this.notify(true);
+  }
+
   setFloat32Jitter(enabled: boolean): void {
     this.config.simulateFloat32Jitter = enabled;
     this.statusMessage = enabled
@@ -397,11 +411,11 @@ export class LidarCadWorkbench {
       this.camera.pitch = 0.19;
       this.camera.distance = 104 * portraitScale;
     } else if (preset === 'viaduct') {
-      // Close civil-survey view of twin bridge pylons, overhead catenary wires, 15cm curbs & crowned roadway
-      this.camera.target = [-8, -2, 6];
-      this.camera.yaw = -2.48;
-      this.camera.pitch = 0.18;
-      this.camera.distance = 42 * portraitScale;
+      // Close unobstructed civil-survey view of twin bridge pylons, overhead catenary wires, 15cm curbs & crowned roadway
+      this.camera.target = [-2, 0, 7.5];
+      this.camera.yaw = -2.05;
+      this.camera.pitch = 0.28;
+      this.camera.distance = 36 * portraitScale;
     } else if (preset === 'rotunda') {
       // Unobstructed hero view from directly across the Mirror Reflecting Lagoon gazing up at the fluted columns & 39.5m dome!
       this.camera.target = [0, 56, 19];

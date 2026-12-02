@@ -1,12 +1,14 @@
 /**
- * Pure WebGPU 500M-Point Compute Rasterizer + Unified 2D Gaussian Surfel (EWA) + GPU CAD Query Engine
+ * Pure WebGPU 2.0B-Point Compute Rasterizer + Unified 2D Gaussian Surfel (EWA) + GPU CAD Query Engine
  *
  * Zero WebGL2 fallback, zero external engine dependencies — 100% raw WebGPU API + WGSL.
- * Supports 4 hardware-optimized profiles:
- *   - Lite (10M pts, 160 MB)
- *   - MacBook Air M5 (50M pts, 800 MB)
- *   - MacBook Pro M3 Max (150M pts, 2.4 GB)
- *   - PC Ultra RTX 5090 (500M pts, 8.0 GB sharded VRAM, 61,035 spatial batches)
+ * Phase 1 architecture:
+ *   - Compact 12 B/pt (Phi + Plo + packed AN) & 8 B/pt (Phi + AN) SoA storage (25-50% less VRAM)
+ *   - Hardware `enable subgroups;` warp coalescing (32->1 + pairwise 2->1 dedup before global atomics)
+ *   - 2-level conservative MIN Hi-Z depth pyramid (4x4 -> 16x16) for occluded-batch rejection
+ *   - 5 hardware-optimized profiles:
+ *       Lite (10M · 115 MB) · Air M5 (50M · 572 MB) · M3 Max (150M · 1.68 GiB)
+ *       PC Ultra (500M · 5.59 GiB) · PC Titan (2.0B · 14.9 GiB, 15 shards)
  */
 import {
   type ConstructionPlane,
@@ -25,7 +27,6 @@ import type { CadCamera } from './camera';
 import { type CadDocument, CAD_LAYER_COLORS } from './cadTools';
 import {
   BATCH_SIZE,
-  BYTES_PER_POINT,
   HARDWARE_PROFILES,
   type DetectedGpuInfo,
   type HardwareProfileId,
@@ -33,6 +34,8 @@ import {
   probeVramAllocation,
 } from './profiles';
 import {
+  CLASS_INDEX_TO_ASPRS,
+  asprsToClassIndex,
   type ColorMode,
   type FrameTelemetry,
   type GpuPointSample,
@@ -48,16 +51,17 @@ import {
   CAD_OVERLAY_WGSL,
   CULL_WGSL,
   GENERATE_WGSL,
+  HIZ_WGSL,
   QUERY_WGSL,
-  RASTER_DEPTH_WGSL,
   RASTER_ID_WGSL,
   RESOLVE_WGSL,
   SPLAT_BUILD_WGSL,
   SPLAT_RENDER_WGSL,
   SPLAT_RESOLVE_WGSL,
+  makeRasterDepthWgsl,
 } from './webgpuShaders';
 
-const FRAME_UNIFORM_BYTES = 384; // 24 x vec4 (exact match to FrameUniforms WGSL struct)
+const FRAME_UNIFORM_BYTES = 480; // 30 x vec4 (exact match to FrameUniforms WGSL struct)
 const PIXEL_HIT_BYTES = 32;
 const SURFEL_BYTES = 32;
 const MAX_QUERY_OUT = 4096;
@@ -78,13 +82,12 @@ interface ShardGpuResources {
   batchCount: number;
   pointCount: number;
   phiBuf: GPUBuffer;
-  ploBuf: GPUBuffer;
-  attrBuf: GPUBuffer;
-  normBuf: GPUBuffer;
+  ploBuf: GPUBuffer | null;
+  anBuf: GPUBuffer;
   visListBuf: GPUBuffer;
   indirectArgsBuf: GPUBuffer;
   shardRangeUniform: GPUBuffer;
-  cullBindGroup: GPUBindGroup;
+  cullBindGroup: GPUBindGroup | null;
   rasterDepthBindGroup: GPUBindGroup | null;
   rasterIdBindGroup: GPUBindGroup | null;
   splatBuildBindGroup: GPUBindGroup | null;
@@ -94,6 +97,69 @@ function hexToRgba(hex: string, a = 1): [number, number, number, number] {
   const clean = hex.replace('#', '');
   const n = parseInt(clean, 16);
   return [((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255, a];
+}
+
+function packAnCpu(
+  r255: number,
+  g255: number,
+  b255: number,
+  nx: number,
+  ny: number,
+  nz: number,
+  matId: number,
+  asprsCls: number,
+): number {
+  const r5 = Math.max(0, Math.min(31, Math.round((r255 / 255) * 31)));
+  const g5 = Math.max(0, Math.min(31, Math.round((g255 / 255) * 31)));
+  const b5 = Math.max(0, Math.min(31, Math.round((b255 / 255) * 31)));
+  const l1 = Math.max(Math.abs(nx) + Math.abs(ny) + Math.abs(nz), 1e-6);
+  let ox = nx / l1;
+  let oy = ny / l1;
+  if (nz / l1 < 0) {
+    const tx = (1 - Math.abs(oy)) * (ox >= 0 ? 1 : -1);
+    const ty = (1 - Math.abs(ox)) * (oy >= 0 ? 1 : -1);
+    ox = tx;
+    oy = ty;
+  }
+  const qx = Math.max(0, Math.min(31, Math.round((ox * 0.5 + 0.5) * 31)));
+  const qy = Math.max(0, Math.min(31, Math.round((oy * 0.5 + 0.5) * 31)));
+  const cls3 = asprsToClassIndex(asprsCls);
+  return (
+    (r5 |
+      (g5 << 5) |
+      (b5 << 10) |
+      (qx << 15) |
+      (qy << 20) |
+      ((matId & 15) << 25) |
+      ((cls3 & 7) << 29)) >>>
+    0
+  );
+}
+
+function decodeOctNormal10Cpu(an: number): Vec3 {
+  const ox = (((an >>> 15) & 31) * (2 / 31)) - 1;
+  const oy = (((an >>> 20) & 31) * (2 / 31)) - 1;
+  let nx = ox;
+  let ny = oy;
+  const nz = 1 - Math.abs(ox) - Math.abs(oy);
+  if (nz < 0) {
+    nx = (1 - Math.abs(oy)) * (ox >= 0 ? 1 : -1);
+    ny = (1 - Math.abs(ox)) * (oy >= 0 ? 1 : -1);
+  }
+  const nl = Math.hypot(nx, ny, nz) || 1;
+  return [nx / nl, ny / nl, nz / nl];
+}
+
+function unpackAsprsCpu(an: number): number {
+  return CLASS_INDEX_TO_ASPRS[(an >>> 29) & 7] ?? 1;
+}
+
+function unpackIntensityCpu(an: number, uplight: number): number {
+  const r = (an & 31) / 31;
+  const g = ((an >>> 5) & 31) / 31;
+  const b = ((an >>> 10) & 31) / 31;
+  const luma = 0.299 * r + 0.587 * g + 0.114 * b;
+  return Math.round(Math.max(15, Math.min(255, (luma * 1.15 + ((uplight & 3) / 3) * 0.18) * 255)));
 }
 
 export class WebGpuUnavailableError extends Error {
@@ -113,6 +179,7 @@ export class PureWebGpuRenderer {
 
   // Pipelines
   private genPipeline: GPUComputePipeline;
+  private hizPipeline: GPUComputePipeline;
   private cullPipeline: GPUComputePipeline;
   private rasterDepthPipeline: GPUComputePipeline;
   private rasterIdPipeline: GPUComputePipeline;
@@ -131,9 +198,25 @@ export class PureWebGpuRenderer {
   private frameF32 = new Float32Array(this.frameUniformCpu);
   private frameU32 = new Uint32Array(this.frameUniformCpu);
 
+  private dummyPloBuf: GPUBuffer;
   private cullCountersBuf: GPUBuffer;
   private countersReadBuf: GPUBuffer;
   private countersPending = false;
+
+  private hizParams0Buf: GPUBuffer;
+  private hizParams1Buf: GPUBuffer;
+  private hizL1Buf: GPUBuffer | null = null;
+  private hizL2Buf: GPUBuffer | null = null;
+  private hizL1W = 1;
+  private hizL1H = 1;
+  private hizL2W = 1;
+  private hizL2H = 1;
+  private hizDown0BG: GPUBindGroup | null = null;
+  private hizDown1BG: GPUBindGroup | null = null;
+  private prevVpRel = new Float32Array(16);
+  private prevCamPos: Vec3 = [0, 0, 0];
+  private hasPrevHiz = false;
+  private prevSliceKey = '';
 
   private batchHeaderBuf: GPUBuffer | null = null;
   private primTableBuf: GPUBuffer | null = null;
@@ -175,8 +258,9 @@ export class PureWebGpuRenderer {
   private overlayCapFloats = 16384 * 7;
   private overlayBindGroup: GPUBindGroup;
 
-  // Timestamp query support (optional)
+  // Optional GPU hardware capabilities
   private hasTimestamps: boolean;
+  private hasSubgroups: boolean;
   private tsQuerySet: GPUQuerySet | null = null;
   private tsResolveBuf: GPUBuffer | null = null;
   private tsReadBuf: GPUBuffer | null = null;
@@ -185,6 +269,7 @@ export class PureWebGpuRenderer {
   // Live state & telemetry
   private activeProfileId: HardwareProfileId;
   private activeProfileLabel = '';
+  private activeBytesPerPoint: 8 | 12 = 12;
   private totalPoints = 0;
   private totalBatches = 0;
   private vramMb = 0;
@@ -200,6 +285,7 @@ export class PureWebGpuRenderer {
   private lastGpuPassMs = -1;
   private lastPickMs = 0;
   private lastVisibleBatches = 0;
+  private lastHizCulledBatches = 0;
   private lastDrawnPoints = 0;
   private lastFarBatches = 0;
   private lastNearBatches = 0;
@@ -226,6 +312,7 @@ export class PureWebGpuRenderer {
     ctx.configure({ device, format: this.format, alphaMode: 'opaque' });
 
     this.hasTimestamps = device.features.has('timestamp-query');
+    this.hasSubgroups = device.features.has('subgroups' as GPUFeatureName);
     if (this.hasTimestamps) {
       this.tsQuerySet = device.createQuerySet({ type: 'timestamp', count: 2 });
       this.tsResolveBuf = device.createBuffer({
@@ -240,8 +327,9 @@ export class PureWebGpuRenderer {
 
     // Compile all WGSL modules & pipelines up front
     const genMod = device.createShaderModule({ label: 'generate', code: GENERATE_WGSL });
+    const hizMod = device.createShaderModule({ label: 'hiz', code: HIZ_WGSL });
     const cullMod = device.createShaderModule({ label: 'cull', code: CULL_WGSL });
-    const rdMod = device.createShaderModule({ label: 'rasterDepth', code: RASTER_DEPTH_WGSL });
+    const rdMod = device.createShaderModule({ label: 'rasterDepth', code: makeRasterDepthWgsl(this.hasSubgroups) });
     const riMod = device.createShaderModule({ label: 'rasterId', code: RASTER_ID_WGSL });
     const resMod = device.createShaderModule({ label: 'resolve', code: RESOLVE_WGSL });
     const sbMod = device.createShaderModule({ label: 'splatBuild', code: SPLAT_BUILD_WGSL });
@@ -254,6 +342,11 @@ export class PureWebGpuRenderer {
       label: 'gen.pipe',
       layout: 'auto',
       compute: { module: genMod, entryPoint: 'generateBatches' },
+    });
+    this.hizPipeline = device.createComputePipeline({
+      label: 'hiz.pipe',
+      layout: 'auto',
+      compute: { module: hizMod, entryPoint: 'hizDownsample' },
     });
     this.cullPipeline = device.createComputePipeline({
       label: 'cull.pipe',
@@ -400,15 +493,30 @@ export class PureWebGpuRenderer {
       size: FRAME_UNIFORM_BYTES,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
+    this.dummyPloBuf = device.createBuffer({
+      label: 'dummyPlo',
+      size: 16,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    });
     this.cullCountersBuf = device.createBuffer({
       label: 'cullCounters',
-      size: 16,
+      size: 32, // 5 atomic counters + 3 pad u32s
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
     });
     this.countersReadBuf = device.createBuffer({
       label: 'countersRead',
-      size: 32, // 16B cull counters + 16B splat indirect
+      size: 48, // 32B cull counters + 16B splat indirect
       usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+    });
+    this.hizParams0Buf = device.createBuffer({
+      label: 'hizParams0',
+      size: 16,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+    this.hizParams1Buf = device.createBuffer({
+      label: 'hizParams1',
+      size: 16,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
 
     this.splatIndirectBuf = device.createBuffer({
@@ -483,6 +591,9 @@ export class PureWebGpuRenderer {
     if (adapter.features.has('timestamp-query')) {
       requiredFeatures.push('timestamp-query');
     }
+    if (adapter.features.has('subgroups' as GPUFeatureName)) {
+      requiredFeatures.push('subgroups' as GPUFeatureName);
+    }
     const requiredLimits: Record<string, number> = {
       maxStorageBufferBindingSize: adapter.limits.maxStorageBufferBindingSize,
       maxBufferSize: adapter.limits.maxBufferSize,
@@ -503,7 +614,7 @@ export class PureWebGpuRenderer {
 
   /**
    * Materializes the Solarpunk Marina Viaduct & Botanical Rotunda Plaza at the chosen hardware profile
-   * (10M / 50M / 150M / 500M genuine stored 20-bit points in sharded VRAM!).
+   * (10M / 50M / 150M / 500M @ 12 B/pt, or 2.0B Titan @ 8 B/pt in sharded VRAM!).
    */
   async loadProfile(
     profileId: HardwareProfileId,
@@ -513,12 +624,15 @@ export class PureWebGpuRenderer {
     this.isGenerating = true;
     this.genProgress = 0.02;
     this.customCloudLabel = null;
+    this.hasPrevHiz = false;
 
     const prof = HARDWARE_PROFILES[profileId];
+    const bpp = prof.bytesPerPoint;
+    const hasPlo = bpp === 12;
     const maxStreamBytes = Math.min(
       this.device.limits.maxStorageBufferBindingSize,
       this.device.limits.maxBufferSize,
-      512 * 1024 * 1024, // 512 MiB per stream => 134.2M pts/shard (4 shards for 500M on 5090!)
+      512 * 1024 * 1024, // 512 MiB per stream => 134.2M pts/shard (16,384 batches/shard < 65,535 dispatch limit!)
     );
     const maxPointsPerShard = Math.max(BATCH_SIZE, Math.floor(maxStreamBytes / 4 / BATCH_SIZE) * BATCH_SIZE);
 
@@ -528,17 +642,19 @@ export class PureWebGpuRenderer {
 
     // OOM-safe probe for large allocations (>= 1.5 GB) so lower GPUs gracefully step down
     let targetPts = prof.targetPoints;
-    const neededBytes = targetPts * BYTES_PER_POINT;
+    const neededBytes = targetPts * bpp;
     if (neededBytes > 1.5 * 1024 * 1024 * 1024) {
-      onProgress?.(0.05, `Probing ${(neededBytes / 1e9).toFixed(1)} GB VRAM for ${prof.shortLabel}...`);
+      onProgress?.(0.05, `Probing ${(neededBytes / (1024 ** 3)).toFixed(1)} GiB VRAM for ${prof.shortLabel}...`);
       const fits = await probeVramAllocation(this.device, neededBytes, Math.min(maxStreamBytes, 512 * 1024 * 1024));
+      await this.device.queue.onSubmittedWorkDone();
       if (!fits) {
         targetPts = prof.fallbackPoints;
         const fitsFallback = await probeVramAllocation(
           this.device,
-          targetPts * BYTES_PER_POINT,
+          targetPts * bpp,
           Math.min(maxStreamBytes, 256 * 1024 * 1024),
         );
+        await this.device.queue.onSubmittedWorkDone();
         if (!fitsFallback) {
           targetPts = Math.min(targetPts, 50_000_000);
         }
@@ -553,9 +669,10 @@ export class PureWebGpuRenderer {
     const compiled = compileSceneBatches(targetPts, maxPointsPerShard);
     this.compiledScene = compiled;
     this.activeProfileId = profileId;
+    this.activeBytesPerPoint = bpp;
     this.activeProfileLabel = targetPts === prof.targetPoints
       ? prof.shortLabel
-      : `${prof.shortLabel.split(' ')[0]} ${(compiled.totalPoints / 1e6).toFixed(0)}M`;
+      : `${prof.shortLabel.split(' ')[0]} ${compiled.totalPoints >= 1e9 ? `${(compiled.totalPoints / 1e9).toFixed(1)}B` : `${(compiled.totalPoints / 1e6).toFixed(0)}M`}`;
 
     // Upload batch headers (48B/batch) & primitive catalog (64B/prim)
     this.batchHeaderBuf?.destroy();
@@ -577,7 +694,7 @@ export class PureWebGpuRenderer {
     // Ensure surfel buffer fits active profile's surfel budget
     this.ensureSurfelBuffer(prof.maxSurfels);
 
-    // Allocate sharded 16 B/pt SoA buffers (Phi, Plo, A, N) & run one-time GPU generator!
+    // Allocate sharded 8 B/pt (Phi+AN) or 12 B/pt (Phi+Plo+AN) SoA buffers & run one-time GPU generator!
     const genParamsBuf = this.device.createBuffer({
       label: 'genParams',
       size: 16,
@@ -586,7 +703,7 @@ export class PureWebGpuRenderer {
 
     const newShards: ShardGpuResources[] = [];
     let generatedBatches = 0;
-    const CHUNK_BATCHES = 2048; // ~16.7M pts per submit keeps browser silky responsive!
+    const CHUNK_BATCHES = targetPts >= 500_000_000 ? 8192 : 2048;
 
     for (const range of compiled.shardBatchRanges) {
       if (epoch !== this.genEpoch) break;
@@ -597,18 +714,15 @@ export class PureWebGpuRenderer {
         size: streamBytes,
         usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
       });
-      const ploBuf = this.device.createBuffer({
-        label: `shard${range.shardIndex}.plo`,
-        size: streamBytes,
-        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-      });
-      const attrBuf = this.device.createBuffer({
-        label: `shard${range.shardIndex}.attr`,
-        size: streamBytes,
-        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-      });
-      const normBuf = this.device.createBuffer({
-        label: `shard${range.shardIndex}.norm`,
+      const ploBuf = hasPlo
+        ? this.device.createBuffer({
+            label: `shard${range.shardIndex}.plo`,
+            size: streamBytes,
+            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+          })
+        : null;
+      const anBuf = this.device.createBuffer({
+        label: `shard${range.shardIndex}.an`,
         size: streamBytes,
         usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
       });
@@ -640,9 +754,8 @@ export class PureWebGpuRenderer {
           { binding: 1, resource: { buffer: this.batchHeaderBuf } },
           { binding: 2, resource: { buffer: this.primTableBuf } },
           { binding: 3, resource: { buffer: phiBuf } },
-          { binding: 4, resource: { buffer: ploBuf } },
-          { binding: 5, resource: { buffer: attrBuf } },
-          { binding: 6, resource: { buffer: normBuf } },
+          { binding: 4, resource: { buffer: ploBuf ?? this.dummyPloBuf } },
+          { binding: 5, resource: { buffer: anBuf } },
         ],
       });
 
@@ -653,7 +766,7 @@ export class PureWebGpuRenderer {
         this.device.queue.writeBuffer(
           genParamsBuf,
           0,
-          new Uint32Array([range.firstBatch + off, chunkN, compiled.batchCount, 0]),
+          new Uint32Array([range.firstBatch + off, chunkN, hasPlo ? 1 : 0, 0]),
         );
         const enc = this.device.createCommandEncoder();
         const pass = enc.beginComputePass();
@@ -666,23 +779,13 @@ export class PureWebGpuRenderer {
 
         generatedBatches += chunkN;
         this.genProgress = Math.min(0.99, generatedBatches / compiled.batchCount);
+        const genM = (generatedBatches * BATCH_SIZE) / 1e6;
+        const totStr = compiled.totalPoints >= 1e9 ? `${(compiled.totalPoints / 1e9).toFixed(1)}B` : `${(compiled.totalPoints / 1e6).toFixed(0)}M`;
         onProgress?.(
           this.genProgress,
-          `Materializing ${(generatedBatches * BATCH_SIZE / 1e6).toFixed(1)}M / ${(compiled.totalPoints / 1e6).toFixed(0)}M points on GPU...`,
+          `Materializing ${genM >= 1000 ? `${(genM / 1000).toFixed(2)}B` : `${genM.toFixed(0)}M`} / ${totStr} points (${bpp} B/pt)...`,
         );
       }
-
-      const cullBindGroup = this.device.createBindGroup({
-        layout: this.cullPipeline.getBindGroupLayout(0),
-        entries: [
-          { binding: 0, resource: { buffer: this.frameUniformBuf } },
-          { binding: 1, resource: { buffer: shardRangeUniform } },
-          { binding: 2, resource: { buffer: this.batchHeaderBuf } },
-          { binding: 3, resource: { buffer: visListBuf } },
-          { binding: 4, resource: { buffer: indirectArgsBuf } },
-          { binding: 5, resource: { buffer: this.cullCountersBuf } },
-        ],
-      });
 
       newShards.push({
         shardIndex: range.shardIndex,
@@ -691,12 +794,11 @@ export class PureWebGpuRenderer {
         pointCount: range.pointCount,
         phiBuf,
         ploBuf,
-        attrBuf,
-        normBuf,
+        anBuf,
         visListBuf,
         indirectArgsBuf,
         shardRangeUniform,
-        cullBindGroup,
+        cullBindGroup: null,
         rasterDepthBindGroup: null,
         rasterIdBindGroup: null,
         splatBuildBindGroup: null,
@@ -707,7 +809,7 @@ export class PureWebGpuRenderer {
 
     if (epoch !== this.genEpoch) {
       for (const s of newShards) {
-        s.phiBuf.destroy(); s.ploBuf.destroy(); s.attrBuf.destroy(); s.normBuf.destroy();
+        s.phiBuf.destroy(); s.ploBuf?.destroy(); s.anBuf.destroy();
         s.visListBuf.destroy(); s.indirectArgsBuf.destroy(); s.shardRangeUniform.destroy();
       }
       return { totalPoints: this.totalPoints, genMs: 0, vramMb: this.vramMb, shardCount: this.shards.length, actualProfileId: this.activeProfileId };
@@ -716,12 +818,14 @@ export class PureWebGpuRenderer {
     this.shards = newShards;
     this.totalPoints = compiled.totalPoints;
     this.totalBatches = compiled.batchCount;
-    this.vramMb = (compiled.totalPoints * BYTES_PER_POINT + compiled.batchHeaderBuffer.byteLength) / (1024 * 1024);
+    this.vramMb = (compiled.totalPoints * bpp + compiled.batchHeaderBuffer.byteLength) / (1024 * 1024);
     this.genMs = performance.now() - t0;
     this.isGenerating = false;
     this.genProgress = 1;
+    this.ensureScreenResources();
     this.rebuildScreenDependentBindGroups();
-    onProgress?.(1, `${(this.totalPoints / 1e6).toFixed(1)}M points ready in ${this.genMs.toFixed(0)} ms`);
+    const readyStr = this.totalPoints >= 1e9 ? `${(this.totalPoints / 1e9).toFixed(2)}B` : `${(this.totalPoints / 1e6).toFixed(1)}M`;
+    onProgress?.(1, `${readyStr} points ready in ${this.genMs.toFixed(0)} ms`);
 
     return {
       totalPoints: this.totalPoints,
@@ -734,7 +838,7 @@ export class PureWebGpuRenderer {
 
   /**
    * Imports a real user-dropped `.las` / `.ply` / `.xyz` point cloud directly into the exact same
-   * sharded 16 B/pt SoA batch storage format so every Pure WebGPU shader, EDL, 2DGS Surfel mode,
+   * sharded 12 B/pt SoA batch storage format so every Pure WebGPU shader, EDL, 2DGS Surfel mode,
    * and GPU CAD tool works seamlessly on external real LiDAR scans!
    */
   async uploadExternalPointCloud(
@@ -748,6 +852,7 @@ export class PureWebGpuRenderer {
 
     ++this.genEpoch;
     this.isGenerating = true;
+    this.hasPrevHiz = false;
     this.destroyShards();
     await this.device.queue.onSubmittedWorkDone();
 
@@ -764,8 +869,7 @@ export class PureWebGpuRenderer {
 
     const phiArr = new Uint32Array(n);
     const ploArr = new Uint32Array(n);
-    const attrArr = new Uint32Array(n);
-    const normArr = new Uint32Array(n);
+    const anArr = new Uint32Array(n);
 
     const sceneMin: Vec3 = [Infinity, Infinity, Infinity];
     const sceneMax: Vec3 = [-Infinity, -Infinity, -Infinity];
@@ -806,12 +910,11 @@ export class PureWebGpuRenderer {
         const qx = Math.min(1048575, Math.max(0, Math.round(((positions[p] - minX) / ex) * 1048575)));
         const qy = Math.min(1048575, Math.max(0, Math.round(((positions[p + 1] - minY) / ey) * 1048575)));
         const qz = Math.min(1048575, Math.max(0, Math.round(((positions[p + 2] - minZ) / ez) * 1048575)));
-        phiArr[idx] = ((qx >> 10) & 1023) | (((qy >> 10) & 1023) << 10) | (((qz >> 10) & 1023) << 20);
-        ploArr[idx] = (qx & 1023) | ((qy & 1023) << 10) | ((qz & 1023) << 20);
+        const uplight = Math.min(3, Math.floor(((intensity[idx] ?? 180) / 255) * 3.99));
+        phiArr[idx] = (((qx >> 10) & 1023) | (((qy >> 10) & 1023) << 10) | (((qz >> 10) & 1023) << 20) | (uplight << 30)) >>> 0;
+        ploArr[idx] = ((qx & 1023) | ((qy & 1023) << 10) | ((qz & 1023) << 20)) >>> 0;
         const c4 = idx * 4;
-        attrArr[idx] = rgba[c4] | (rgba[c4 + 1] << 8) | (rgba[c4 + 2] << 16) | ((rgba[c4 + 3] || 1) << 24);
-        // Upward default octahedral normal (128, 128) + intensity
-        normArr[idx] = 128 | (128 << 8) | ((intensity[idx] ?? 180) << 16) | (2 << 24);
+        anArr[idx] = packAnCpu(rgba[c4], rgba[c4 + 1], rgba[c4 + 2], 0, 0, 1, 2, rgba[c4 + 3] || 1);
       }
     }
 
@@ -841,12 +944,10 @@ export class PureWebGpuRenderer {
     const bytes = Math.max(16, n * 4);
     const phiBuf = this.device.createBuffer({ size: bytes, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
     const ploBuf = this.device.createBuffer({ size: bytes, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
-    const attrBuf = this.device.createBuffer({ size: bytes, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
-    const normBuf = this.device.createBuffer({ size: bytes, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+    const anBuf = this.device.createBuffer({ size: bytes, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
     this.device.queue.writeBuffer(phiBuf, 0, phiArr);
     this.device.queue.writeBuffer(ploBuf, 0, ploArr);
-    this.device.queue.writeBuffer(attrBuf, 0, attrArr);
-    this.device.queue.writeBuffer(normBuf, 0, normArr);
+    this.device.queue.writeBuffer(anBuf, 0, anArr);
 
     const visListBuf = this.device.createBuffer({ size: Math.max(64, batchCount * 16), usage: GPUBufferUsage.STORAGE });
     const indirectArgsBuf = this.device.createBuffer({
@@ -859,36 +960,27 @@ export class PureWebGpuRenderer {
     });
     this.device.queue.writeBuffer(shardRangeUniform, 0, new Uint32Array([0, batchCount, 0, 0]));
 
-    const cullBindGroup = this.device.createBindGroup({
-      layout: this.cullPipeline.getBindGroupLayout(0),
-      entries: [
-        { binding: 0, resource: { buffer: this.frameUniformBuf } },
-        { binding: 1, resource: { buffer: shardRangeUniform } },
-        { binding: 2, resource: { buffer: this.batchHeaderBuf } },
-        { binding: 3, resource: { buffer: visListBuf } },
-        { binding: 4, resource: { buffer: indirectArgsBuf } },
-        { binding: 5, resource: { buffer: this.cullCountersBuf } },
-      ],
-    });
-
     this.ensureSurfelBuffer(Math.min(n, HARDWARE_PROFILES[this.activeProfileId].maxSurfels));
     this.shards = [{
       shardIndex: 0,
       firstBatch: 0,
       batchCount,
       pointCount: n,
-      phiBuf, ploBuf, attrBuf, normBuf,
-      visListBuf, indirectArgsBuf, shardRangeUniform, cullBindGroup,
+      phiBuf, ploBuf, anBuf,
+      visListBuf, indirectArgsBuf, shardRangeUniform,
+      cullBindGroup: null,
       rasterDepthBindGroup: null,
       rasterIdBindGroup: null,
       splatBuildBindGroup: null,
     }];
+    this.activeBytesPerPoint = 12;
     this.totalPoints = n;
     this.totalBatches = batchCount;
-    this.vramMb = (n * BYTES_PER_POINT) / (1024 * 1024);
+    this.vramMb = (n * 12) / (1024 * 1024);
     this.customCloudLabel = label;
     this.isGenerating = false;
     this.genProgress = 1;
+    this.ensureScreenResources();
     this.rebuildScreenDependentBindGroups();
 
     return { totalPoints: n, vramMb: this.vramMb };
@@ -897,9 +989,8 @@ export class PureWebGpuRenderer {
   private destroyShards(): void {
     for (const s of this.shards) {
       s.phiBuf.destroy();
-      s.ploBuf.destroy();
-      s.attrBuf.destroy();
-      s.normBuf.destroy();
+      s.ploBuf?.destroy();
+      s.anBuf.destroy();
       s.visListBuf.destroy();
       s.indirectArgsBuf.destroy();
       s.shardRangeUniform.destroy();
@@ -929,18 +1020,21 @@ export class PureWebGpuRenderer {
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     const w = Math.max(2, Math.floor((this.canvas.clientWidth || 1280) * dpr));
     const h = Math.max(2, Math.floor((this.canvas.clientHeight || 720) * dpr));
-    if (w === this.width && h === this.height && this.depthBuf && this.winGbuf && this.depthTex) {
+    if (w === this.width && h === this.height && this.depthBuf && this.winGbuf && this.depthTex && this.hizL1Buf && this.hizL2Buf) {
       return;
     }
     this.width = w;
     this.height = h;
     this.canvas.width = w;
     this.canvas.height = h;
+    this.hasPrevHiz = false;
 
     this.depthBuf?.destroy();
     this.winGbuf?.destroy();
     this.depthTex?.destroy();
     this.splatAccumTex?.destroy();
+    this.hizL1Buf?.destroy();
+    this.hizL2Buf?.destroy();
 
     const pixCount = w * h;
     this.depthBuf = this.device.createBuffer({
@@ -953,6 +1047,40 @@ export class PureWebGpuRenderer {
       size: pixCount * PIXEL_HIT_BYTES,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
     });
+    this.hizL1W = Math.max(1, Math.ceil(w / 4));
+    this.hizL1H = Math.max(1, Math.ceil(h / 4));
+    this.hizL2W = Math.max(1, Math.ceil(this.hizL1W / 4));
+    this.hizL2H = Math.max(1, Math.ceil(this.hizL1H / 4));
+    this.hizL1Buf = this.device.createBuffer({
+      label: 'hizL1',
+      size: Math.max(16, this.hizL1W * this.hizL1H * 4),
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    });
+    this.hizL2Buf = this.device.createBuffer({
+      label: 'hizL2',
+      size: Math.max(16, this.hizL2W * this.hizL2H * 4),
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    });
+    this.device.queue.writeBuffer(this.hizParams0Buf, 0, new Uint32Array([w, h, this.hizL1W, this.hizL1H]));
+    this.device.queue.writeBuffer(this.hizParams1Buf, 0, new Uint32Array([this.hizL1W, this.hizL1H, this.hizL2W, this.hizL2H]));
+
+    this.hizDown0BG = this.device.createBindGroup({
+      layout: this.hizPipeline.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: this.hizParams0Buf } },
+        { binding: 1, resource: { buffer: this.depthBuf } },
+        { binding: 2, resource: { buffer: this.hizL1Buf } },
+      ],
+    });
+    this.hizDown1BG = this.device.createBindGroup({
+      layout: this.hizPipeline.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: this.hizParams1Buf } },
+        { binding: 1, resource: { buffer: this.hizL1Buf } },
+        { binding: 2, resource: { buffer: this.hizL2Buf } },
+      ],
+    });
+
     this.depthTex = this.device.createTexture({
       label: 'depthTex',
       size: [w, h],
@@ -987,8 +1115,22 @@ export class PureWebGpuRenderer {
   }
 
   private rebuildScreenDependentBindGroups(): void {
-    if (!this.depthBuf || !this.winGbuf || !this.batchHeaderBuf || !this.surfelBuf) return;
+    if (!this.depthBuf || !this.winGbuf || !this.batchHeaderBuf || !this.surfelBuf || !this.hizL1Buf || !this.hizL2Buf) return;
     for (const s of this.shards) {
+      const plo = s.ploBuf ?? this.dummyPloBuf;
+      s.cullBindGroup = this.device.createBindGroup({
+        layout: this.cullPipeline.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: this.frameUniformBuf } },
+          { binding: 1, resource: { buffer: s.shardRangeUniform } },
+          { binding: 2, resource: { buffer: this.batchHeaderBuf } },
+          { binding: 3, resource: { buffer: this.hizL1Buf } },
+          { binding: 4, resource: { buffer: this.hizL2Buf } },
+          { binding: 5, resource: { buffer: s.visListBuf } },
+          { binding: 6, resource: { buffer: s.indirectArgsBuf } },
+          { binding: 7, resource: { buffer: this.cullCountersBuf } },
+        ],
+      });
       s.rasterDepthBindGroup = this.device.createBindGroup({
         layout: this.rasterDepthPipeline.getBindGroupLayout(0),
         entries: [
@@ -996,7 +1138,7 @@ export class PureWebGpuRenderer {
           { binding: 1, resource: { buffer: this.batchHeaderBuf } },
           { binding: 2, resource: { buffer: s.visListBuf } },
           { binding: 3, resource: { buffer: s.phiBuf } },
-          { binding: 4, resource: { buffer: s.ploBuf } },
+          { binding: 4, resource: { buffer: plo } },
           { binding: 5, resource: { buffer: this.depthBuf } },
         ],
       });
@@ -1007,11 +1149,10 @@ export class PureWebGpuRenderer {
           { binding: 1, resource: { buffer: this.batchHeaderBuf } },
           { binding: 2, resource: { buffer: s.visListBuf } },
           { binding: 3, resource: { buffer: s.phiBuf } },
-          { binding: 4, resource: { buffer: s.ploBuf } },
-          { binding: 5, resource: { buffer: s.attrBuf } },
-          { binding: 6, resource: { buffer: s.normBuf } },
-          { binding: 7, resource: { buffer: this.depthBuf } },
-          { binding: 8, resource: { buffer: this.winGbuf } },
+          { binding: 4, resource: { buffer: plo } },
+          { binding: 5, resource: { buffer: s.anBuf } },
+          { binding: 6, resource: { buffer: this.depthBuf } },
+          { binding: 7, resource: { buffer: this.winGbuf } },
         ],
       });
       s.splatBuildBindGroup = this.device.createBindGroup({
@@ -1022,11 +1163,10 @@ export class PureWebGpuRenderer {
           { binding: 2, resource: { buffer: this.batchHeaderBuf } },
           { binding: 3, resource: { buffer: s.visListBuf } },
           { binding: 4, resource: { buffer: s.phiBuf } },
-          { binding: 5, resource: { buffer: s.ploBuf } },
-          { binding: 6, resource: { buffer: s.attrBuf } },
-          { binding: 7, resource: { buffer: s.normBuf } },
-          { binding: 8, resource: { buffer: this.surfelBuf } },
-          { binding: 9, resource: { buffer: this.splatIndirectBuf } },
+          { binding: 5, resource: { buffer: plo } },
+          { binding: 6, resource: { buffer: s.anBuf } },
+          { binding: 7, resource: { buffer: this.surfelBuf } },
+          { binding: 8, resource: { buffer: this.splatIndirectBuf } },
         ],
       });
     }
@@ -1196,61 +1336,97 @@ export class PureWebGpuRenderer {
     const projScaleY = (this.height * 0.5) / Math.tan(camera.fovRad * 0.5);
     const tSec = (now - this.startTime) * 0.001;
 
-    // Pack FrameUniforms (exact 384 bytes)
-    this.frameF32.set(vpRel, 0);      // 0..15
-    this.frameF32.set(invVpRel, 16);  // 16..31
-    for (let p = 0; p < 6; p++) {
-      this.frameF32.set(planes[p], 32 + p * 4); // 32..55
+    // Temporal Hi-Z validity check: disable for 1 frame on teleports, fast camera whips, slice changes, or surfel mode
+    const sliceKey = `${config.sliceEnabled ? 1 : 0}:${config.sliceAxis}:${config.slicePos.toFixed(2)}:${config.sliceHalfThick.toFixed(2)}:${config.clipEnabled ? 1 : 0}`;
+    if (sliceKey !== this.prevSliceKey) {
+      this.hasPrevHiz = false;
+      this.prevSliceKey = sliceKey;
     }
-    this.frameF32[56] = eye[0];
-    this.frameF32[57] = eye[1];
-    this.frameF32[58] = eye[2];
-    this.frameF32[59] = tSec;
+    const camJump = Math.hypot(
+      eye[0] - this.prevCamPos[0],
+      eye[1] - this.prevCamPos[1],
+      eye[2] - this.prevCamPos[2],
+    );
+    let vpDelta = 0;
+    if (this.hasPrevHiz) {
+      for (let i = 0; i < 16; i++) {
+        const d = Math.abs(vpRel[i] - this.prevVpRel[i]);
+        if (d > vpDelta) vpDelta = d;
+      }
+    }
+    const hizActive =
+      config.hizEnabled &&
+      config.renderStyle === 'points' &&
+      this.hasPrevHiz &&
+      camJump < 1.5 &&
+      vpDelta < 0.14;
 
-    this.frameF32[60] = config.utmOrigin[0];
-    this.frameF32[61] = config.utmOrigin[1];
-    this.frameF32[62] = config.utmOrigin[2];
-    this.frameF32[63] = config.simulateFloat32Jitter ? 1.0 : 0.0;
+    // Pack FrameUniforms (exact 480 bytes = 30 x vec4 = 120 floats/uints)
+    this.frameF32.set(vpRel, 0);              // 0..15
+    this.frameF32.set(invVpRel, 16);          // 16..31
+    this.frameF32.set(this.prevVpRel, 32);    // 32..47
+    for (let p = 0; p < 6; p++) {
+      this.frameF32.set(planes[p], 48 + p * 4); // 48..71
+    }
+    this.frameF32[72] = eye[0];
+    this.frameF32[73] = eye[1];
+    this.frameF32[74] = eye[2];
+    this.frameF32[75] = tSec;
 
-    this.frameF32[64] = this.width;
-    this.frameF32[65] = this.height;
-    this.frameF32[66] = projScaleY;
-    this.frameF32[67] = prof.lodDensity;
+    this.frameF32[76] = this.prevCamPos[0];
+    this.frameF32[77] = this.prevCamPos[1];
+    this.frameF32[78] = this.prevCamPos[2];
+    this.frameF32[79] = hizActive ? 1.0 : 0.0;
 
-    this.frameU32[68] = COLOR_MODE_MAP[config.colorMode] ?? 0;
-    this.frameU32[69] = config.edlEnabled ? 1 : 0;
-    this.frameU32[70] = config.lodEnabled ? 1 : 0;
-    this.frameU32[71] = config.holeFillEnabled ? 1 : 0;
+    this.frameF32[80] = config.utmOrigin[0];
+    this.frameF32[81] = config.utmOrigin[1];
+    this.frameF32[82] = config.utmOrigin[2];
+    this.frameF32[83] = config.simulateFloat32Jitter ? 1.0 : 0.0;
 
-    this.frameU32[72] = config.sliceEnabled ? 1 : 0;
-    this.frameU32[73] = config.sliceAxis === 'x' ? 0 : 1;
-    this.frameU32[74] = this.totalBatches;
-    this.frameU32[75] = activePlane ? 1 : 0;
+    this.frameF32[84] = this.width;
+    this.frameF32[85] = this.height;
+    this.frameF32[86] = projScaleY;
+    this.frameF32[87] = prof.lodDensity;
 
-    this.frameF32[76] = config.slicePos;
-    this.frameF32[77] = config.sliceHalfThick;
-    this.frameF32[78] = config.edlStrength;
-    this.frameF32[79] = prof.highQualityLagoon ? 1.0 : 0.0;
+    this.frameU32[88] = COLOR_MODE_MAP[config.colorMode] ?? 0;
+    this.frameU32[89] = config.edlEnabled ? 1 : 0;
+    this.frameU32[90] = config.lodEnabled ? 1 : 0;
+    this.frameU32[91] = config.holeFillEnabled ? 1 : 0;
 
-    this.frameF32[80] = activePlane ? activePlane.origin[0] : 0;
-    this.frameF32[81] = activePlane ? activePlane.origin[1] : 0;
-    this.frameF32[82] = activePlane ? activePlane.origin[2] : 0;
-    this.frameF32[83] = 0.06; // ±60 mm tolerance
+    this.frameU32[92] = config.sliceEnabled ? 1 : 0;
+    this.frameU32[93] = config.sliceAxis === 'x' ? 0 : 1;
+    this.frameU32[94] = this.totalBatches;
+    this.frameU32[95] = activePlane ? 1 : 0;
 
-    this.frameF32[84] = activePlane ? activePlane.normal[0] : 0;
-    this.frameF32[85] = activePlane ? activePlane.normal[1] : 0;
-    this.frameF32[86] = activePlane ? activePlane.normal[2] : 1;
-    this.frameF32[87] = 0;
+    this.frameF32[96] = config.slicePos;
+    this.frameF32[97] = config.sliceHalfThick;
+    this.frameF32[98] = config.edlStrength;
+    this.frameF32[99] = this.activeBytesPerPoint === 12 ? 1.0 : 0.0;
 
-    this.frameF32[88] = config.clipBox.min[0];
-    this.frameF32[89] = config.clipBox.min[1];
-    this.frameF32[90] = config.clipBox.min[2];
-    this.frameF32[91] = config.clipEnabled ? 1.0 : 0.0;
+    this.frameF32[100] = activePlane ? activePlane.origin[0] : 0;
+    this.frameF32[101] = activePlane ? activePlane.origin[1] : 0;
+    this.frameF32[102] = activePlane ? activePlane.origin[2] : 0;
+    this.frameF32[103] = 0.06; // ±60 mm tolerance
 
-    this.frameF32[92] = config.clipBox.max[0];
-    this.frameF32[93] = config.clipBox.max[1];
-    this.frameF32[94] = config.clipBox.max[2];
-    this.frameF32[95] = 0;
+    this.frameF32[104] = activePlane ? activePlane.normal[0] : 0;
+    this.frameF32[105] = activePlane ? activePlane.normal[1] : 0;
+    this.frameF32[106] = activePlane ? activePlane.normal[2] : 1;
+    this.frameF32[107] = 0;
+
+    this.frameF32[108] = config.clipBox.min[0];
+    this.frameF32[109] = config.clipBox.min[1];
+    this.frameF32[110] = config.clipBox.min[2];
+    this.frameF32[111] = config.clipEnabled ? 1.0 : 0.0;
+
+    this.frameF32[112] = config.clipBox.max[0];
+    this.frameF32[113] = config.clipBox.max[1];
+    this.frameF32[114] = config.clipBox.max[2];
+    this.frameF32[115] = 0;
+
+    this.frameU32[116] = this.hizL1W;
+    this.frameU32[117] = this.hizL1H;
+    this.frameU32[118] = this.hizL2W;
+    this.frameU32[119] = this.hizL2H;
 
     this.device.queue.writeBuffer(this.frameUniformBuf, 0, this.frameUniformCpu);
 
@@ -1272,19 +1448,21 @@ export class PureWebGpuRenderer {
         this.device.queue.writeBuffer(s.indirectArgsBuf, 0, initIndirect);
       }
 
-      // PASS 1: Batch Frustum + Slice Culling & Adaptive Prefix LOD
+      // PASS 1: Batch Frustum + Slice + 2-Level Hi-Z Occlusion Culling & Adaptive Prefix LOD
       const cullPass = enc.beginComputePass({
         label: 'cull',
         ...(recordTs && this.tsQuerySet ? { timestampWrites: { querySet: this.tsQuerySet, beginningOfPassWriteIndex: 0 } } : {}),
       });
       cullPass.setPipeline(this.cullPipeline);
       for (const s of this.shards) {
+        if (!s.cullBindGroup) continue;
         cullPass.setBindGroup(0, s.cullBindGroup);
         cullPass.dispatchWorkgroups(Math.ceil(s.batchCount / 256));
       }
       cullPass.end();
 
       if (config.renderStyle === 'surfels' && this.surfelBuf && this.splatRenderBindGroup && this.splatResolveBindGroup) {
+        this.hasPrevHiz = false;
         // UNIFIED 2D GAUSSIAN SURFEL (EWA) PIPELINE
         this.device.queue.writeBuffer(this.splatIndirectBuf, 0, new Uint32Array([6, 0, 0, 0]));
         const estVisible = Math.max(1, this.lastDrawnPoints || this.totalPoints);
@@ -1349,7 +1527,7 @@ export class PureWebGpuRenderer {
         sresPass.draw(3);
         sresPass.end();
       } else if (this.resolveBindGroup) {
-        // SCHÜTZ HPG 2022 COMPUTE POINT CLOUD PIPELINE (Up to 500M points!)
+        // SCHÜTZ HPG 2022 COMPUTE POINT CLOUD PIPELINE (Up to 2.0B points + Subgroups + Hi-Z!)
         const rdPass = enc.beginComputePass({ label: 'rasterDepth' });
         rdPass.setPipeline(this.rasterDepthPipeline);
         for (const s of this.shards) {
@@ -1358,6 +1536,27 @@ export class PureWebGpuRenderer {
           rdPass.dispatchWorkgroupsIndirect(s.indirectArgsBuf, 0);
         }
         rdPass.end();
+
+        // Build 2-level conservative MIN Hi-Z depth pyramid (4x4 -> 16x16) for next frame's cull pass
+        if (config.hizEnabled && this.hizDown0BG && this.hizDown1BG) {
+          const hiz0Pass = enc.beginComputePass({ label: 'hizDown0' });
+          hiz0Pass.setPipeline(this.hizPipeline);
+          hiz0Pass.setBindGroup(0, this.hizDown0BG);
+          hiz0Pass.dispatchWorkgroups(Math.ceil(this.hizL1W / 8), Math.ceil(this.hizL1H / 8));
+          hiz0Pass.end();
+
+          const hiz1Pass = enc.beginComputePass({ label: 'hizDown1' });
+          hiz1Pass.setPipeline(this.hizPipeline);
+          hiz1Pass.setBindGroup(0, this.hizDown1BG);
+          hiz1Pass.dispatchWorkgroups(Math.ceil(this.hizL2W / 8), Math.ceil(this.hizL2H / 8));
+          hiz1Pass.end();
+
+          this.prevVpRel.set(vpRel);
+          this.prevCamPos = [eye[0], eye[1], eye[2]];
+          this.hasPrevHiz = true;
+        } else {
+          this.hasPrevHiz = false;
+        }
 
         const riPass = enc.beginComputePass({ label: 'rasterId' });
         riPass.setPipeline(this.rasterIdPipeline);
@@ -1405,8 +1604,8 @@ export class PureWebGpuRenderer {
 
       // Non-blocking telemetry readback every 6 frames
       if (!this.countersPending && (this.frameCounter % 6 === 1)) {
-        enc.copyBufferToBuffer(this.cullCountersBuf, 0, this.countersReadBuf, 0, 16);
-        enc.copyBufferToBuffer(this.splatIndirectBuf, 0, this.countersReadBuf, 16, 16);
+        enc.copyBufferToBuffer(this.cullCountersBuf, 0, this.countersReadBuf, 0, 32);
+        enc.copyBufferToBuffer(this.splatIndirectBuf, 0, this.countersReadBuf, 32, 16);
         this.countersPending = true;
       }
 
@@ -1432,7 +1631,8 @@ export class PureWebGpuRenderer {
         this.lastDrawnPoints = data[1];
         this.lastFarBatches = data[2];
         this.lastNearBatches = data[3];
-        this.lastSurfelCount = data[5];
+        this.lastHizCulledBatches = data[4];
+        this.lastSurfelCount = data[9]; // offset 32B -> u32[8]=vertexCount, u32[9]=instanceCount
         this.countersReadBuf.unmap();
         this.countersPending = false;
       }).catch(() => { this.countersPending = false; });
@@ -1455,6 +1655,9 @@ export class PureWebGpuRenderer {
       profileLabel: this.customCloudLabel ? `Imported · ${this.customCloudLabel}` : (this.activeProfileLabel || prof.shortLabel),
       gpuName: this.gpuInfo.displayLabel,
       renderStyle: config.renderStyle,
+      bytesPerPoint: this.activeBytesPerPoint,
+      hasSubgroups: this.hasSubgroups,
+      hizEnabled: config.hizEnabled,
       fps: this.smoothFps,
       frameMs: this.smoothFrameMs,
       gpuPassMs: this.lastGpuPassMs,
@@ -1462,6 +1665,7 @@ export class PureWebGpuRenderer {
       totalPoints: this.totalPoints,
       drawnPoints: this.lastDrawnPoints,
       visibleBatches: this.lastVisibleBatches,
+      hizCulledBatches: config.hizEnabled ? this.lastHizCulledBatches : 0,
       totalBatches: this.totalBatches,
       farBatches: this.lastFarBatches,
       nearBatches: this.lastNearBatches,
@@ -1517,24 +1721,15 @@ export class PureWebGpuRenderer {
           const d2 = dx * dx + dy * dy;
           if (d2 < bestDist2) {
             bestDist2 = d2;
-            const attr = u32[i8 + 1];
-            const normW = u32[i8 + 2];
-            const ox = ((normW & 255) / 255) * 2 - 1;
-            const oy = (((normW >> 8) & 255) / 255) * 2 - 1;
-            let nx = ox, ny = oy, nz = 1 - Math.abs(ox) - Math.abs(oy);
-            if (nz < 0) {
-              const tx = (1 - Math.abs(oy)) * (ox >= 0 ? 1 : -1);
-              const ty = (1 - Math.abs(ox)) * (oy >= 0 ? 1 : -1);
-              nx = tx; ny = ty;
-            }
-            const nl = Math.hypot(nx, ny, nz) || 1;
+            const an = u32[i8 + 1];
+            const uplight = u32[i8 + 2];
             bestHit = {
               pointIndex: id - 1,
               position: [f32[i8 + 4], f32[i8 + 5], f32[i8 + 6]],
-              normal: [nx / nl, ny / nl, nz / nl],
-              pointClass: (attr >> 24) & 255,
-              pointIntensity: (normW >> 16) & 255,
-              materialId: (normW >> 24) & 15,
+              normal: decodeOctNormal10Cpu(an),
+              pointClass: unpackAsprsCpu(an),
+              pointIntensity: unpackIntensityCpu(an, uplight),
+              materialId: (an >>> 25) & 15,
               pickMs: performance.now() - t0,
             };
           }
@@ -1628,7 +1823,8 @@ export class PureWebGpuRenderer {
         const qF = new Float32Array(qBuf);
         const qU = new Uint32Array(qBuf);
         qF[0] = center[0]; qF[1] = center[1]; qF[2] = center[2]; qF[3] = r;
-        qU[4] = modeCode; qU[5] = take; qU[6] = cap; qU[7] = stepStride;
+        qU[4] = modeCode; qU[5] = take; qU[6] = cap;
+        qU[7] = (stepStride & 65535) | ((this.activeBytesPerPoint === 12 ? 1 : 0) << 16);
         this.device.queue.writeBuffer(this.queryParamsBuf, 0, qBuf);
 
         const s = this.shards[si];
@@ -1639,11 +1835,10 @@ export class PureWebGpuRenderer {
             { binding: 1, resource: { buffer: this.batchHeaderBuf } },
             { binding: 2, resource: { buffer: this.queryCandBuf } },
             { binding: 3, resource: { buffer: s.phiBuf } },
-            { binding: 4, resource: { buffer: s.ploBuf } },
-            { binding: 5, resource: { buffer: s.attrBuf } },
-            { binding: 6, resource: { buffer: s.normBuf } },
-            { binding: 7, resource: { buffer: this.queryOutBuf } },
-            { binding: 8, resource: { buffer: this.queryCountBuf } },
+            { binding: 4, resource: { buffer: s.ploBuf ?? this.dummyPloBuf } },
+            { binding: 5, resource: { buffer: s.anBuf } },
+            { binding: 6, resource: { buffer: this.queryOutBuf } },
+            { binding: 7, resource: { buffer: this.queryCountBuf } },
           ],
         });
 
@@ -1683,18 +1878,10 @@ export class PureWebGpuRenderer {
         const i8 = i * 8;
         xyz.push(f32[i8], f32[i8 + 1], f32[i8 + 2]);
         intensities.push(f32[i8 + 3]);
-        const attr = u32[i8 + 4];
-        const normW = u32[i8 + 5];
-        classes.push((attr >> 24) & 255);
-        const ox = ((normW & 255) / 255) * 2 - 1;
-        const oy = (((normW >> 8) & 255) / 255) * 2 - 1;
-        let nx = ox, ny = oy, nz = 1 - Math.abs(ox) - Math.abs(oy);
-        if (nz < 0) {
-          nx = (1 - Math.abs(oy)) * (ox >= 0 ? 1 : -1);
-          ny = (1 - Math.abs(ox)) * (oy >= 0 ? 1 : -1);
-        }
-        const nl = Math.hypot(nx, ny, nz) || 1;
-        normals.push(nx / nl, ny / nl, nz / nl);
+        const an = u32[i8 + 4];
+        classes.push(unpackAsprsCpu(an));
+        const n = decodeOctNormal10Cpu(an);
+        normals.push(n[0], n[1], n[2]);
       }
 
       this.queryCountReadBuf.unmap();
@@ -1778,6 +1965,11 @@ export class PureWebGpuRenderer {
     this.primTableBuf?.destroy();
     this.depthBuf?.destroy();
     this.winGbuf?.destroy();
+    this.hizL1Buf?.destroy();
+    this.hizL2Buf?.destroy();
+    this.hizParams0Buf.destroy();
+    this.hizParams1Buf.destroy();
+    this.dummyPloBuf.destroy();
     this.depthTex?.destroy();
     this.splatAccumTex?.destroy();
     this.surfelBuf?.destroy();
