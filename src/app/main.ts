@@ -12,6 +12,7 @@ import { ExplainerPlayer } from './explainerPlayer';
 import type { ShowcaseScenarioId } from '../engine/workbench';
 import type { HardwareProfileId } from '../engine/profiles';
 import { HARDWARE_PROFILES } from '../engine/profiles';
+import { IMAGE_WORLD_PRESETS } from '../engine/imageWorld';
 
 const app = document.getElementById('app')!;
 
@@ -25,6 +26,7 @@ app.innerHTML = `
       </a>
       <nav class="nav-links" aria-label="Page sections">
         <a href="#workbench-mount">Live Engine</a>
+        <a href="#photo-worlds">Photo Worlds</a>
         <a href="#letter">Personal Note</a>
         <a href="#resume">Resume</a>
         <a href="#projects">GitHub Portfolio</a>
@@ -45,15 +47,15 @@ app.innerHTML = `
               <span class="pulse"></span>
               <span>Personalized Application Showcase · Mach9 — Software Engineer, 3D Graphics (San Francisco · SoMa)</span>
             </div>
-            <h1>Surveyor Engine: <span class="accent">Pure WebGPU 500M-Point</span> LiDAR &amp; 2D Surfels</h1>
+            <h1>Surveyor Engine: <span class="accent">Pure WebGPU 5.0B</span> LiDAR, Rust WASM &amp; Photo Worlds</h1>
             <p class="hero-lede-sm">
-              Press <strong>Play Guided Walkthrough</strong> for a 90-second voiceover tour with closed captions &amp; speed control driving the live Pure WebGPU engine below — scaling seamlessly from <strong>Lite (10M)</strong> &amp; <strong>Air M5 (50M)</strong> to <strong>M3 Max (150M)</strong> and <strong>PC Ultra (500M pts)</strong>.
+              Press <strong>Play Guided Walkthrough</strong> for a 90-second tour driving the live engine below, scale from <strong>10M → 2.0B Resident Titan → 5.0B Virtual Octree</strong>, stream real <strong>HTTP Range COPC LAZ v1.4</strong> via Rust WASM SIMD128, or step straight into any <strong>5.0B Photo World</strong> in Earth First-Person Walk &amp; Fly.
             </p>
           </div>
           <div class="hero-quick-badges">
-            <span class="hq-pill"><strong>500M pts</strong> Sharded WebGPU Compute</span>
-            <span class="hq-pill"><strong>2D Surfels</strong> Unified EWA + 3DGS PLY</span>
-            <span class="hq-pill"><strong>M.S. CS</strong> Univ. of Utah · SF 94117</span>
+            <span class="hq-pill"><strong>5.0B pts</strong> Virtual Octree + LRU</span>
+            <span class="hq-pill"><strong>Rust WASM</strong> SIMD128 + LAZ v1.4</span>
+            <span class="hq-pill"><strong>Photo Worlds</strong> WebGPU + MoGe-2</span>
           </div>
         </div>
 
@@ -63,16 +65,71 @@ app.innerHTML = `
         <!-- Live Interactive Pure WebGPU LiDAR-to-CAD Workbench -->
         <div id="workbench-mount"></div>
 
+        <!-- 1.5 VISUAL 5.0B PHOTO WORLDS EXPLORER & UPLOAD GALLERY -->
+        <div class="photo-worlds-panel" id="photo-worlds">
+          <div class="pw-head">
+            <div>
+              <span class="demo-links-kicker">5.00B IMAGE-TO-WORLD · FIRST-PERSON WALK &amp; FLY</span>
+              <h2>Explore 5.0B Photo Worlds — or Turn Any Photo Into One</h2>
+              <p>Click any world to drop straight into its 5.00B-point LDI + 360° virtual octree in the live viewport above (<strong>WASD</strong> walk · <strong>Space</strong> jump · <strong>2×Space / F</strong> fly up to 88 m/s · <strong>Esc</strong> orbit).</p>
+            </div>
+            <div class="pw-head-actions">
+              <button type="button" class="btn" data-pw-return-city>5.0B Bayfront LiDAR City</button>
+              <button type="button" class="btn" data-pw-stream-copc>Stream COPC (.copc.laz Range)</button>
+            </div>
+          </div>
+
+          <div class="pw-grid">
+            ${IMAGE_WORLD_PRESETS.map((w) => `
+              <article class="pw-card" data-pw-card="${w.id}">
+                <button type="button" class="pw-card-hit" data-pw-launch="${w.id}">
+                  <div class="pw-thumb-wrap">
+                    <img class="pw-thumb" src="${w.colorUrl}" alt="${w.title}" loading="lazy" />
+                    <span class="pw-badge">5.00B · FP WALK/FLY</span>
+                    <span class="pw-active-pill" data-pw-active-pill>ACTIVE IN VIEWPORT</span>
+                  </div>
+                  <div class="pw-card-body">
+                    <h3>${w.title}</h3>
+                    <p>${w.subtitle}</p>
+                  </div>
+                </button>
+                <div class="pw-card-foot">
+                  <button type="button" class="pw-explore-btn" data-pw-launch="${w.id}">Explore in Viewport ↑</button>
+                  <a class="pw-fs-link" href="./demo.html?world=${w.id}" target="_blank" rel="noopener">Fullscreen ↗</a>
+                </div>
+              </article>
+            `).join('')}
+
+            <article class="pw-card pw-card-upload">
+              <div class="pw-upload-hero">
+                <div class="pw-upload-icon">✦</div>
+                <h3>Upload Any Photo → 5.00B World</h3>
+                <p>Runs <strong>Depth Anything V2 Small (Apache-2.0)</strong> right on your browser WebGPU, or uses our <strong>Railway + Hugging Face MoGe-2 (MIT)</strong> cloud depth API.</p>
+              </div>
+              <div class="pw-upload-actions">
+                <label class="btn btn-primary pw-upload-btn">
+                  Instant Browser WebGPU
+                  <input type="file" accept="image/*" data-pw-upload="browser-webgpu" hidden />
+                </label>
+                <label class="btn pw-upload-btn">
+                  Cloud MoGe-2 (Railway + HF)
+                  <input type="file" accept="image/*" data-pw-upload="cloud-moge2" hidden />
+                </label>
+              </div>
+            </article>
+          </div>
+        </div>
+
         <!-- 2. PROMINENT ACTION LINKS DIRECTLY BELOW THE EXPLAINER -->
         <div class="demo-links-bar">
           <div class="demo-links-left">
             <span class="demo-links-kicker">EXPLORE THIS PROJECT</span>
-            <p>Zero-dependency TypeScript &amp; Pure WebGPU WGSL Compute — Schütz HPG 2022 adaptive precision, 2DGS surfels, and GPU CAD tools built specifically for Mach9.</p>
+            <p>Pure WebGPU WGSL Compute + Subgroups + 2-Phase Hi-Z, Pure-Rust WASM SIMD128 (221 KB), real HTTP 206 COPC LAZ v1.4 streaming, and 5.0B Photo Worlds built for Mach9.</p>
           </div>
           <div class="demo-links-actions">
             <a class="btn btn-primary" href="./demo.html" target="_blank" rel="noopener">Launch Fullscreen Live Demo ↗</a>
             <a class="btn" href="${CANDIDATE.headlinerRepo}" target="_blank" rel="noopener">GitHub Repo &amp; Technical README ↗</a>
-            <button type="button" class="btn btn-bts" data-open-bts="architecture">Behind the Scenes · Architecture &amp; Papers</button>
+            <button type="button" class="btn btn-bts" data-open-bts="billion-wasm">Behind the Scenes · 5.0B, Rust WASM &amp; COPC</button>
           </div>
         </div>
       </div>
@@ -343,4 +400,51 @@ document.querySelectorAll<HTMLButtonElement>('[data-jump-scenario]').forEach((bt
     void wb.runShowcaseScenario(sc);
     document.getElementById('workbench-mount')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
   });
+});
+
+// Wire visual 5.0B Photo Worlds gallery cards & uploads right into the live workbench above
+const scrollToWorkbench = (): void => {
+  document.getElementById('workbench-mount')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+};
+
+document.querySelectorAll<HTMLButtonElement>('[data-pw-launch]').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    const wid = btn.dataset.pwLaunch;
+    if (!wid) return;
+    explainer.pause();
+    void wb.loadImageWorldPreset(wid);
+    scrollToWorkbench();
+  });
+});
+
+document.querySelectorAll<HTMLInputElement>('[data-pw-upload]').forEach((inp) => {
+  inp.addEventListener('change', () => {
+    const file = inp.files?.[0];
+    const backend = (inp.dataset.pwUpload as 'browser-webgpu' | 'cloud-moge2') ?? 'auto';
+    if (file) {
+      explainer.pause();
+      void wb.uploadPhotoToWorld(file, backend);
+      scrollToWorkbench();
+    }
+    inp.value = '';
+  });
+});
+
+document.querySelector('[data-pw-return-city]')?.addEventListener('click', () => {
+  explainer.pause();
+  void wb.setProfile('virtual-5b');
+  scrollToWorkbench();
+});
+
+document.querySelector('[data-pw-stream-copc]')?.addEventListener('click', () => {
+  explainer.pause();
+  void wb.streamCopcDemo();
+  scrollToWorkbench();
+});
+
+const pwCards = Array.from(document.querySelectorAll<HTMLElement>('[data-pw-card]'));
+wb.subscribe((snap) => {
+  for (const card of pwCards) {
+    card.classList.toggle('is-active', Boolean(snap.activeImageWorldId) && card.dataset.pwCard === snap.activeImageWorldId);
+  }
 });

@@ -197,8 +197,8 @@ export function buildImageWorldPayload(
   const dw = input.depthWidth;
   const dh = input.depthHeight;
   const aspect = cw / Math.max(1, ch);
-  // Generous horizontal frustum spread so 1:1 / 4:3 photos immerse widescreen viewports cleanly on spawn!
-  const effectiveAspect = Math.max(aspect, 1.48);
+  // Widescreen-capable horizontal frustum spread so 1:1 / 4:3 photos fill 16:9 & 16:10 viewports edge-to-edge on spawn!
+  const effectiveAspect = Math.max(aspect, 1.76);
   const fovYRad = ((input.fovYDeg ?? 48) * Math.PI) / 180;
   const tanHalfY = Math.tan(fovYRad * 0.5);
   const tanHalfX = tanHalfY * effectiveAspect;
@@ -743,8 +743,8 @@ export function buildImageWorldPayload(
     paramsF32,
     spawnPos: [0, 0, eyeZ],
     spawnYaw: 0,
-    spawnPitch: ((input.spawnPitchDeg ?? -2) * Math.PI) / 180,
-    fovRad: fovYRad,
+    spawnPitch: 0,
+    fovRad: fovYRad * 0.86,
     ground,
     palette,
   };
