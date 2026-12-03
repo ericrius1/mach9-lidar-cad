@@ -152,11 +152,17 @@ async function callHuggingFaceDepthSpace(imageBytes, filename, mime) {
   const imgUrl = imgItem?.url || (imgItem?.path ? `${HF_SPACE_URL}/gradio_api/file=${imgItem.path}` : null);
   if (!imgUrl) throw new Error('HF Space output missing depth image URL');
 
-  const dResp = await fetch(imgUrl, { headers: authHeaders, signal: AbortSignal.timeout(15_000) });
+  // Security (P1-3): Only forward HF_TOKEN when download origin matches HF_SPACE_URL!
+  const dlHeaders =
+    HF_TOKEN && new URL(imgUrl, HF_SPACE_URL).origin === new URL(HF_SPACE_URL).origin
+      ? authHeaders
+      : {};
+  const dResp = await fetch(imgUrl, { headers: dlHeaders, signal: AbortSignal.timeout(15_000) });
   if (!dResp.ok) throw new Error(`HF depth download HTTP ${dResp.status}`);
   const dBuf = Buffer.from(await dResp.arrayBuffer());
   return {
     depthPngBase64: dBuf.toString('base64'),
+    depthFormat: 'grayscale',
     width: 512,
     height: 512,
     fovYDeg: 54,
@@ -164,8 +170,26 @@ async function callHuggingFaceDepthSpace(imageBytes, filename, mime) {
   };
 }
 
+// Simple per-IP sliding-window rate limiter for /api/depth (12 req/min)
+const ipHits = new Map();
+function allowDepthRate(req) {
+  const ip = String(req.headers['x-forwarded-for'] || req.socket?.remoteAddress || 'anon').split(',')[0].trim();
+  const now = Date.now();
+  const recent = (ipHits.get(ip) || []).filter((t) => now - t < 60_000);
+  if (recent.length >= 12) return false;
+  recent.push(now);
+  ipHits.set(ip, recent);
+  if (ipHits.size > 2000) ipHits.clear();
+  return true;
+}
+
 async function handleDepthApi(req, res) {
   setCors(res);
+  if (!allowDepthRate(req)) {
+    res.writeHead(429, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: 'Rate limit exceeded (12/min)', fallback: 'browser-webgpu-depth-anything-v2-small' }));
+    return;
+  }
   try {
     const raw = await readBody(req, MAX_UPLOAD_BYTES);
     const { bytes, filename, mime } = extractImageBytes(raw, req.headers['content-type']);
@@ -204,10 +228,17 @@ async function handleDepthApi(req, res) {
 
 async function serveStatic(req, res, urlPath) {
   setCors(res);
-  let rel = decodeURIComponent(urlPath.split('?')[0]);
+  let rel;
+  try {
+    rel = decodeURIComponent(urlPath.split('?')[0]);
+  } catch {
+    res.writeHead(400, { 'Content-Type': 'text/plain' });
+    res.end('Bad Request: malformed URI encoding');
+    return;
+  }
   if (rel === '/' || rel === '') rel = '/demo.html';
   const safePath = path.normalize(path.join(DIST_DIR, rel));
-  if (!safePath.startsWith(DIST_DIR)) {
+  if (safePath !== DIST_DIR && !safePath.startsWith(DIST_DIR + path.sep)) {
     res.writeHead(403);
     res.end('Forbidden');
     return;
@@ -228,26 +259,52 @@ async function serveStatic(req, res, urlPath) {
   const contentType = MIME[ext] || 'application/octet-stream';
   const range = req.headers.range;
 
+  const pipeStream = (opts) => {
+    const st = fs.createReadStream(target, opts);
+    st.on('error', () => {
+      if (!res.headersSent) res.writeHead(500);
+      res.end();
+    });
+    st.pipe(res);
+  };
+
   if (range) {
-    const m = range.match(/bytes=(\d*)-(\d*)/);
-    if (m) {
-      const start = m[1] ? parseInt(m[1], 10) : 0;
-      const end = m[2] ? Math.min(stat.size - 1, parseInt(m[2], 10)) : stat.size - 1;
-      if (start <= end && start < stat.size) {
-        res.writeHead(206, {
-          'Content-Type': contentType,
-          'Content-Range': `bytes ${start}-${end}/${stat.size}`,
-          'Accept-Ranges': 'bytes',
-          'Content-Length': String(end - start + 1),
-          'Cache-Control': 'public, max-age=3600',
-        });
-        if (req.method === 'HEAD') {
+    const m = range.match(/^bytes=(\d*)-(\d*)$/);
+    if (m && (m[1] !== '' || m[2] !== '')) {
+      let start;
+      let end;
+      if (m[1] === '') {
+        // Suffix byte range: `bytes=-N` -> last N bytes!
+        const suffix = parseInt(m[2], 10);
+        if (!Number.isFinite(suffix) || suffix <= 0) {
+          res.writeHead(416, { 'Content-Range': `bytes */${stat.size}` });
           res.end();
           return;
         }
-        fs.createReadStream(target, { start, end }).pipe(res);
+        start = Math.max(0, stat.size - suffix);
+        end = stat.size - 1;
+      } else {
+        start = parseInt(m[1], 10);
+        end = m[2] !== '' ? Math.min(stat.size - 1, parseInt(m[2], 10)) : stat.size - 1;
+      }
+      if (start > end || start >= stat.size) {
+        res.writeHead(416, { 'Content-Range': `bytes */${stat.size}` });
+        res.end();
         return;
       }
+      res.writeHead(206, {
+        'Content-Type': contentType,
+        'Content-Range': `bytes ${start}-${end}/${stat.size}`,
+        'Accept-Ranges': 'bytes',
+        'Content-Length': String(end - start + 1),
+        'Cache-Control': 'public, max-age=3600',
+      });
+      if (req.method === 'HEAD') {
+        res.end();
+        return;
+      }
+      pipeStream({ start, end });
+      return;
     }
   }
 
@@ -261,41 +318,49 @@ async function serveStatic(req, res, urlPath) {
     res.end();
     return;
   }
-  fs.createReadStream(target).pipe(res);
+  pipeStream(undefined);
 }
 
 const server = http.createServer(async (req, res) => {
-  const url = req.url || '/';
-  if (req.method === 'OPTIONS') {
-    setCors(res);
-    res.writeHead(204);
-    res.end();
-    return;
+  try {
+    const url = req.url || '/';
+    if (req.method === 'OPTIONS') {
+      setCors(res);
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+    if (url.startsWith('/api/health')) {
+      setCors(res);
+      const cacheEntries = fs.existsSync(CACHE_DIR)
+        ? fs.readdirSync(CACHE_DIR).filter((f) => f.endsWith('.json')).length
+        : 0;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          ok: true,
+          service: 'mach9-image-to-world-5b',
+          host: 'Railway (CPU container + SHA-256 cache)',
+          upstreamGpuSpace: HF_SPACE_URL,
+          browserFallbackModel: 'onnx-community/depth-anything-v2-small (Apache-2.0, WebGPU)',
+          upstreamLicense: 'MoGe-2 (MIT)',
+          cacheEntries,
+        }),
+      );
+      return;
+    }
+    if (url.startsWith('/api/depth') && req.method === 'POST') {
+      await handleDepthApi(req, res);
+      return;
+    }
+    await serveStatic(req, res, url);
+  } catch (err) {
+    console.error('[Server Error]', err);
+    if (!res.headersSent) {
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+    }
+    res.end(JSON.stringify({ error: 'Internal server error' }));
   }
-  if (url.startsWith('/api/health')) {
-    setCors(res);
-    const cacheEntries = fs.existsSync(CACHE_DIR)
-      ? fs.readdirSync(CACHE_DIR).filter((f) => f.endsWith('.json')).length
-      : 0;
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(
-      JSON.stringify({
-        ok: true,
-        service: 'mach9-image-to-world-5b',
-        host: 'Railway (CPU container + SHA-256 cache)',
-        upstreamGpuSpace: HF_SPACE_URL,
-        browserFallbackModel: 'onnx-community/depth-anything-v2-small (Apache-2.0, WebGPU)',
-        upstreamLicense: 'MoGe-2 (MIT)',
-        cacheEntries,
-      }),
-    );
-    return;
-  }
-  if (url.startsWith('/api/depth') && req.method === 'POST') {
-    await handleDepthApi(req, res);
-    return;
-  }
-  await serveStatic(req, res, url);
 });
 
 server.listen(PORT, '0.0.0.0', () => {

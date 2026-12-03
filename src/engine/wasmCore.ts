@@ -598,7 +598,9 @@ export class SurveyorWasmCore {
     minZ = -5,
     maxZ = 45,
   ): { positions: Float32Array; rgba: Uint8Array; intensity: Uint8Array; count: number } | null {
-    if (pointCount <= 0 || chunkBytes.byteLength === 0) return null;
+    // P1-13 safety: guard against malicious/corrupt pointCount causing wasm32 usize wrap!
+    const safeMaxPts = Math.min(2_000_000, chunkBytes.byteLength * 64);
+    if (pointCount <= 0 || pointCount > safeMaxPts || chunkBytes.byteLength === 0) return null;
     const cPtr = this.mustAlloc(chunkBytes.byteLength);
     const vPtr = this.mustAlloc(laszipVlrBytes.byteLength);
     const pPtr = this.mustAlloc(11 * 8);

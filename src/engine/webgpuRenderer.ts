@@ -1115,10 +1115,14 @@ export class PureWebGpuRenderer {
       rawArenas.push({ arenaIndex: a, slotCapacity: slotsHere, phiBuf, anBuf });
     }
     const arenaOom = await this.device.popErrorScope();
-    if (arenaOom) {
+    if (arenaOom || epoch !== this.genEpoch) {
       for (const a of rawArenas) { a.phiBuf.destroy(); a.anBuf.destroy(); }
-      this.destroyVirtualResources();
-      throw new Error('Insufficient VRAM for Photo World GPU page pool');
+      if (epoch === this.genEpoch) {
+        this.destroyVirtualResources();
+        this.isGenerating = false;
+        throw new Error('Insufficient VRAM for Photo World GPU page pool');
+      }
+      return { totalPoints: this.totalPoints, genMs: 0, vramMb: this.vramMb, shardCount: 0 };
     }
 
     const fgView = this.iwFgColorTex.createView();

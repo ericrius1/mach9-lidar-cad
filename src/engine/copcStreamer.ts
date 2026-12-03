@@ -223,9 +223,10 @@ export async function streamCopcCloud(
   }
 
   const localOrigin: Vec3 = [info.center[0], info.center[1], info.center[2] - info.halfsize * 0.25];
+  const isSfMarina = Math.abs(localOrigin[0] - 548542) < 5000 && Math.abs(localOrigin[1] - 4183841) < 5000;
   const origin: SurveyOrigin = {
     crsName: `COPC 1.0 LAZ v1.4 (${source.isHttpRange ? 'HTTP Range' : 'File.slice'})`,
-    epsg: 'EPSG:26910',
+    epsg: isSfMarina ? 'EPSG:26910' : 'COPC-CRS',
     easting: localOrigin[0],
     northing: localOrigin[1],
     elevation: localOrigin[2],

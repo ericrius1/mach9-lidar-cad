@@ -153,7 +153,7 @@ class ImageWorldHeightfield implements WorldGroundQuery {
     const u = (x + this.halfSpan) / (2 * this.halfSpan);
     const v = (y + this.halfSpan) / (2 * this.halfSpan);
     if (u <= 0 || u >= 1 || v <= 0 || v >= 1) {
-      return this.baseGroundZ + surroundTerrainDelta(x, y);
+      return this.baseGroundZ + surroundTerrainDelta(x, y) - 1.6;
     }
     const gx = u * (this.gridSize - 1);
     const gy = v * (this.gridSize - 1);
@@ -399,7 +399,7 @@ export function buildImageWorldPayload(
     for (let gx = 0; gx < gridN; gx++) {
       const wx = -gridHalf + (gx / (gridN - 1)) * 2 * gridHalf;
       const gi = gy * gridN + gx;
-      heights[gi] = hCnt[gi] > 0 ? Math.max(-18, Math.min(28, hSum[gi] / hCnt[gi])) : baseGroundZ + surroundTerrainDelta(wx, wy);
+      heights[gi] = hCnt[gi] > 0 ? Math.max(-18, Math.min(28, hSum[gi] / hCnt[gi])) : baseGroundZ + surroundTerrainDelta(wx, wy) - 1.6;
     }
   }
   // 2 gentle box-blur passes so walking across depth noise feels buttery smooth!
@@ -758,7 +758,7 @@ export async function loadPresetImageWorld(preset: ImageWorldPreset): Promise<Im
 
   const [colorBmp, depthBmp] = await Promise.all([
     createImageBitmap(await colorResp.blob()),
-    createImageBitmap(await depthResp.blob()),
+    createImageBitmap(await depthResp.blob(), { colorSpaceConversion: 'none', premultiplyAlpha: 'none' }),
   ]);
 
   const cw = colorBmp.width;

@@ -80,6 +80,7 @@ async function decodeImageFile(file: File | Blob, maxDim = 1024): Promise<{
   height: number;
   rgba: Uint8ClampedArray;
   dataUrl: string;
+  strippedBlob: Blob;
 }> {
   const bmp = await createImageBitmap(file);
   const scale = Math.min(1, maxDim / Math.max(bmp.width, bmp.height));
@@ -93,11 +94,16 @@ async function decodeImageFile(file: File | Blob, maxDim = 1024): Promise<{
   bmp.close();
   const rgba = ctx.getImageData(0, 0, width, height).data;
   const dataUrl = canvas.toDataURL('image/jpeg', 0.92);
-  return { width, height, rgba, dataUrl };
+  // EXIF/GPS-stripped JPEG blob for safe optional cloud upload (P1-6!)
+  const strippedBlob = await new Promise<Blob>((resolve) =>
+    canvas.toBlob((b) => resolve(b ?? file), 'image/jpeg', 0.90),
+  );
+  return { width, height, rgba, dataUrl, strippedBlob };
 }
 
 interface CloudDepthApiResponse {
   depthPngBase64: string;
+  depthFormat?: 'packed16' | 'grayscale';
   width: number;
   height: number;
   fovYDeg?: number;
@@ -106,7 +112,8 @@ interface CloudDepthApiResponse {
 }
 
 async function tryCloudDepthApi(
-  file: File | Blob,
+  strippedBlob: Blob,
+  fileName: string,
   onProgress?: (ev: DepthProgressEvent) => void,
 ): Promise<{
   depthWidth: number;
@@ -116,19 +123,24 @@ async function tryCloudDepthApi(
   fovYDeg?: number;
   modelLabel: string;
 } | null> {
-  const endpoint = CONFIGURED_API_BASE
-    ? `${CONFIGURED_API_BASE.replace(/\/$/, '')}/api/depth`
-    : '/api/depth';
+  // On static hosts without VITE_DEPTH_API_URL (e.g. ericlevin.dev/mach9/), skip /api/depth unless relative health check exists!
+  const apiBase = CONFIGURED_API_BASE
+    ? CONFIGURED_API_BASE.replace(/\/$/, '')
+    : window.location.pathname.startsWith('/mach9')
+      ? ''
+      : window.location.origin;
+  if (!apiBase) return null;
+  const endpoint = `${apiBase}/api/depth`;
   onProgress?.({
     phase: 'inferring',
     progress: 0.25,
-    label: 'Uploading image to Railway + Hugging Face MoGe-2 (MIT) depth API...',
+    label: 'Uploading EXIF-stripped image to Railway + Hugging Face MoGe-2 (MIT) depth API...',
   });
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 35_000);
+  const timer = setTimeout(() => ctrl.abort(), 20_000);
   try {
     const fd = new FormData();
-    fd.append('image', file, file instanceof File ? file.name : 'upload.jpg');
+    fd.append('image', strippedBlob, fileName.replace(/\.[^.]+$/, '.jpg'));
     const resp = await fetch(endpoint, { method: 'POST', body: fd, signal: ctrl.signal });
     if (!resp.ok) return null;
     const ct = resp.headers.get('content-type') || '';
@@ -136,11 +148,13 @@ async function tryCloudDepthApi(
     const data = (await resp.json()) as CloudDepthApiResponse;
     if (!data.depthPngBase64) return null;
 
-    // Decode packed 16-bit RGB PNG from cloud API
     const binStr = atob(data.depthPngBase64);
     const bytes = new Uint8Array(binStr.length);
     for (let i = 0; i < binStr.length; i++) bytes[i] = binStr.charCodeAt(i);
-    const bmp = await createImageBitmap(new Blob([bytes], { type: 'image/png' }));
+    const bmp = await createImageBitmap(new Blob([bytes], { type: 'image/png' }), {
+      colorSpaceConversion: 'none',
+      premultiplyAlpha: 'none',
+    });
     const dw = bmp.width;
     const dh = bmp.height;
     const c = document.createElement('canvas');
@@ -151,10 +165,20 @@ async function tryCloudDepthApi(
     bmp.close();
     const dRgba = ctx.getImageData(0, 0, dw, dh).data;
     const closeness = new Float32Array(dw * dh);
-    const skyMask = new Uint8Array(dw * dh);
-    for (let i = 0; i < dw * dh; i++) {
-      closeness[i] = ((dRgba[i * 4] << 8) | dRgba[i * 4 + 1]) / 65535.0;
-      skyMask[i] = dRgba[i * 4 + 2];
+    let skyMask: Uint8Array | undefined;
+    if (data.depthFormat === 'packed16') {
+      skyMask = new Uint8Array(dw * dh);
+      for (let i = 0; i < dw * dh; i++) {
+        closeness[i] = ((dRgba[i * 4] << 8) | dRgba[i * 4 + 1]) / 65535.0;
+        skyMask[i] = dRgba[i * 4 + 2];
+      }
+    } else {
+      // Standard grayscale / luminance depth map from HF Space
+      const lum = new Float32Array(dw * dh);
+      for (let i = 0; i < dw * dh; i++) {
+        lum[i] = (0.299 * dRgba[i * 4] + 0.587 * dRgba[i * 4 + 1] + 0.114 * dRgba[i * 4 + 2]) / 255.0;
+      }
+      closeness.set(normalizeDepthOutput(lum, dw, dh, 1));
     }
     return {
       depthWidth: dw,
@@ -222,9 +246,9 @@ export async function generateImageWorldFromFile(
   let fovYDeg = 54;
   let modelLabel = '';
 
-  // 1. Optional Cloud Depth Path (Railway API + Hugging Face MoGe-2 MIT)
+  // 1. Optional Cloud Depth Path (Railway API + Hugging Face MoGe-2 MIT) using EXIF-stripped 1024px JPEG
   if (backend === 'cloud-moge2' || (backend === 'auto' && CONFIGURED_API_BASE)) {
-    const cloud = await tryCloudDepthApi(file, onProgress);
+    const cloud = await tryCloudDepthApi(decoded.strippedBlob, file.name, onProgress);
     if (cloud) {
       depthWidth = cloud.depthWidth;
       depthHeight = cloud.depthHeight;

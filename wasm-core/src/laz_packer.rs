@@ -564,6 +564,11 @@ pub extern "C" fn copc_decode_laz_chunk_to_local_f32(
     let Ok(vlr) = laz::LazVlr::read_from(&mut std::io::Cursor::new(vlr_bytes)) else {
         return 0;
     };
+    // P1-12 safety: verify LASzip VLR item byte size matches header rec_len so `laz` can never panic!
+    let vlr_rec_len = vlr.items_size() as usize;
+    if vlr_rec_len < 20 || vlr_rec_len > 512 || vlr_rec_len > rec_len {
+        return 0;
+    }
 
     let sx = params[0];
     let sy = params[1];
