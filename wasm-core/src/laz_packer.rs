@@ -165,9 +165,9 @@ pub extern "C" fn pack_points_f32_simd(
     }
 
     while i < n {
-        let qx = (((xyz[i * 3] - min_x) * inv_ex).clamp(0.0, 1.0) * 1023.0) as u32;
-        let qy = (((xyz[i * 3 + 1] - min_y) * inv_ey).clamp(0.0, 1.0) * 1023.0) as u32;
-        let qz = (((xyz[i * 3 + 2] - min_z) * inv_ez).clamp(0.0, 1.0) * 1023.0) as u32;
+        let qx = ((xyz[i * 3] - min_x) * (inv_ex * 1023.0)).clamp(0.0, 1023.0) as u32;
+        let qy = ((xyz[i * 3 + 1] - min_y) * (inv_ey * 1023.0)).clamp(0.0, 1023.0) as u32;
+        let qz = ((xyz[i * 3 + 2] - min_z) * (inv_ez * 1023.0)).clamp(0.0, 1023.0) as u32;
         let m = expand_bits_10_scalar(qx)
             | (expand_bits_10_scalar(qy) << 1)
             | (expand_bits_10_scalar(qz) << 2);
@@ -175,48 +175,37 @@ pub extern "C" fn pack_points_f32_simd(
         i += 1;
     }
 
-    // 3. Sort by Morton key, then write out in bit-reversed rank order (Van der Corput stratification!)
-    //    within each 8,192-point batch so every Prefix LOD slice 0..K covers the space uniformly!
-    const BATCH: usize = 8192;
-    for chunk in keys.chunks_mut(BATCH) {
-        chunk.sort_unstable();
-    }
+    // 3. Global 30-bit Morton sort + global bit-reversed Van der Corput stratification across ALL `n` points!
+    //    Ensures any Prefix LOD slice `0..K` (even for >8,192-point clouds or COPC nodes!) uniformly spans the entire volume!
+    keys.sort_unstable();
 
     let q20_sx = inv_ex * 1_048_575.0;
     let q20_sy = inv_ey * 1_048_575.0;
     let q20_sz = inv_ez * 1_048_575.0;
 
-    let mut base = 0usize;
-    while base < n {
-        let cnt = BATCH.min(n - base);
-        // Pick smallest power of 2 >= cnt for exact bit-reversed Van der Corput rank mapping
-        let pow2 = cnt.next_power_of_two();
-        let shift = 32 - pow2.trailing_zeros();
-
-        let mut dst_local = 0usize;
-        for r in 0..pow2 {
-            let src_rank = if shift == 32 { 0 } else { (r as u32).reverse_bits() >> shift } as usize;
-            if src_rank >= cnt {
-                continue;
-            }
-            let src_idx = (keys[base + src_rank] & 0xffff_ffff) as usize;
-            let dst = base + dst_local;
-            dst_local += 1;
-
-            let qx = (((xyz[src_idx * 3] - min_x) * q20_sx + 0.5).clamp(0.0, 1_048_575.0)) as u32;
-            let qy = (((xyz[src_idx * 3 + 1] - min_y) * q20_sy + 0.5).clamp(0.0, 1_048_575.0)) as u32;
-            let qz = (((xyz[src_idx * 3 + 2] - min_z) * q20_sz + 0.5).clamp(0.0, 1_048_575.0)) as u32;
-            let uplight = ((inten[src_idx] as u32) >> 6) & 3;
-
-            out_phi[dst] = ((qx >> 10) & 1023)
-                | (((qy >> 10) & 1023) << 10)
-                | (((qz >> 10) & 1023) << 20)
-                | (uplight << 30);
-            out_plo[dst] = (qx & 1023) | ((qy & 1023) << 10) | ((qz & 1023) << 20);
-            let c4 = src_idx * 4;
-            out_an[dst] = pack_an_upward(rgba[c4], rgba[c4 + 1], rgba[c4 + 2], rgba[c4 + 3]);
+    let pow2 = n.next_power_of_two();
+    let shift = 32 - pow2.trailing_zeros();
+    let mut dst = 0usize;
+    for r in 0..pow2 {
+        let src_rank = if shift == 32 { 0 } else { (r as u32).reverse_bits() >> shift } as usize;
+        if src_rank >= n {
+            continue;
         }
-        base += cnt;
+        let src_idx = (keys[src_rank] & 0xffff_ffff) as usize;
+
+        let qx = (((xyz[src_idx * 3] - min_x) * q20_sx + 0.5).clamp(0.0, 1_048_575.0)) as u32;
+        let qy = (((xyz[src_idx * 3 + 1] - min_y) * q20_sy + 0.5).clamp(0.0, 1_048_575.0)) as u32;
+        let qz = (((xyz[src_idx * 3 + 2] - min_z) * q20_sz + 0.5).clamp(0.0, 1_048_575.0)) as u32;
+        let uplight = ((inten[src_idx] as u32) >> 6) & 3;
+
+        out_phi[dst] = ((qx >> 10) & 1023)
+            | (((qy >> 10) & 1023) << 10)
+            | (((qz >> 10) & 1023) << 20)
+            | (uplight << 30);
+        out_plo[dst] = (qx & 1023) | ((qy & 1023) << 10) | ((qz & 1023) << 20);
+        let c4 = src_idx * 4;
+        out_an[dst] = pack_an_upward(rgba[c4], rgba[c4 + 1], rgba[c4 + 2], rgba[c4 + 3]);
+        dst += 1;
     }
 
     n as u32
@@ -280,7 +269,11 @@ pub extern "C" fn parse_las_to_local_f32(
     }
     let pdrf = pdrf_raw & 0x3f;
     let rec_len = rd_u16(buf, 105) as usize;
-    if rec_len < 20 || offset_to_data >= buf_len {
+    let min_rec_len: usize = match pdrf {
+        0 => 20, 1 => 28, 2 => 26, 3 => 34, 4 => 57, 5 => 63,
+        6 => 30, 7 => 36, 8 => 38, 9 => 59, 10 => 67, _ => 20,
+    };
+    if rec_len < min_rec_len || offset_to_data >= buf_len {
         return 0;
     }
 
@@ -312,15 +305,15 @@ pub extern "C" fn parse_las_to_local_f32(
 
     let avail = (buf_len - offset_to_data) / rec_len;
     let n_total = (total_pts as usize).min(avail);
-    let count = n_total.min(max_points);
-    let stride = (n_total / count.max(1)).max(1);
-    let actual = (n_total + stride - 1) / stride;
-    let actual = actual.min(max_points);
+    let actual = n_total.min(max_points);
+    if actual == 0 {
+        return 0;
+    }
 
     let rgb_off: Option<usize> = match pdrf {
         2 => Some(20),
         3 | 5 => Some(28),
-        7 | 8 => Some(30),
+        7 | 8 | 10 => Some(30),
         _ => None,
     };
     let cls_off: usize = if pdrf >= 6 { 16 } else { 15 };
@@ -332,7 +325,8 @@ pub extern "C" fn parse_las_to_local_f32(
 
     let z_span = (max_z - min_z).max(1.0);
     for out_i in 0..actual {
-        let p_off = offset_to_data + (out_i * stride) * rec_len;
+        let src_i = (((out_i as u64) * (n_total as u64)) / (actual as u64)) as usize;
+        let p_off = offset_to_data + src_i * rec_len;
         if p_off + rec_len > buf_len {
             break;
         }

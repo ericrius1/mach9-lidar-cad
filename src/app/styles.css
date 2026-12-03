@@ -2474,6 +2474,29 @@ a:hover { text-decoration: underline; }
 .bts-bitnote { font-size: 11.5px; color: #94a3b8; }
 .bts-footnote { font-size: 12px; color: #94a3b8; font-style: italic; margin-top: 6px; }
 
+/* Photo-to-World 5.0B Solarpunk emerald-teal accent pill */
+.wb-pill-photo {
+  border-color: rgba(45, 212, 191, 0.55) !important;
+  background: linear-gradient(135deg, rgba(16, 185, 129, 0.22), rgba(14, 165, 233, 0.22)) !important;
+  color: #a7f3d0 !important;
+}
+.wb-pill-photo:hover, .wb-pill-photo.active {
+  border-color: #34d399 !important;
+  background: linear-gradient(135deg, rgba(16, 185, 129, 0.42), rgba(14, 165, 233, 0.38)) !important;
+  color: #ecfdf5 !important;
+}
+.wb-select {
+  min-width: 88px;
+  flex-shrink: 0;
+}
+.wb-topbar {
+  gap: 5px;
+}
+.wb-topbar .wb-pill {
+  padding: 4px 8px;
+  font-size: 11px;
+}
+
 /* Mobile-first responsive adjustments (390px iPhone portrait -> tablet) */
 .wb-mobile-tools-btn { display: none; }
 

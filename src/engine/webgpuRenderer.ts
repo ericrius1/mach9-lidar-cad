@@ -55,11 +55,13 @@ import {
   buildVirtualOctree,
 } from './virtualOctree';
 import { getWasmCoreSync, initWasmCore } from './wasmCore';
+import type { ImageWorldGpuPayload } from './imageWorld';
 import {
   CAD_OVERLAY_WGSL,
   CULL_VIRTUAL_WGSL,
   CULL_WGSL,
   GENERATE_WGSL,
+  GEN_IMAGE_WORLD_PAGES_WGSL,
   GEN_VIRTUAL_PAGES_WGSL,
   HIZ_DOWN0_WGSL,
   HIZ_DOWN1_WGSL,
@@ -212,6 +214,8 @@ export class PureWebGpuRenderer {
   // Pipelines
   private genPipeline: GPUComputePipeline;
   private genVirtualPipeline: GPUComputePipeline;
+  private genImageWorldPipeline: GPUComputePipeline;
+  private activeVirtGenPipeline: GPUComputePipeline;
   private hizDown0Pipeline: GPUComputePipeline;
   private hizDown1Pipeline: GPUComputePipeline;
   private cullPipeline: GPUComputePipeline;
@@ -273,6 +277,12 @@ export class PureWebGpuRenderer {
   private virtGenParamsBuf: GPUBuffer;
   private virtGenJobsBuf: GPUBuffer;
   private virtCullBindGroup: GPUBindGroup | null = null;
+  // Image-to-World 5.0B GPU textures + params
+  private iwParamsBuf: GPUBuffer | null = null;
+  private iwFgColorTex: GPUTexture | null = null;
+  private iwBgColorTex: GPUTexture | null = null;
+  private iwDepthLdiTex: GPUTexture | null = null;
+  private needWinGbufClear = true;
   private virtCountersReadBuf: GPUBuffer;
   private virtReqReadBuf: GPUBuffer;
   private virtTouchReadBuf: GPUBuffer | null = null;
@@ -401,6 +411,7 @@ export class PureWebGpuRenderer {
     // Compile all WGSL modules & pipelines up front
     const genMod = device.createShaderModule({ label: 'generate', code: GENERATE_WGSL });
     const genVirtMod = device.createShaderModule({ label: 'genVirtual', code: GEN_VIRTUAL_PAGES_WGSL });
+    const genIwMod = device.createShaderModule({ label: 'genImageWorld', code: GEN_IMAGE_WORLD_PAGES_WGSL });
     const hiz0Mod = device.createShaderModule({ label: 'hizDown0', code: HIZ_DOWN0_WGSL });
     const hiz1Mod = device.createShaderModule({ label: 'hizDown1', code: HIZ_DOWN1_WGSL });
     const cullMod = device.createShaderModule({ label: 'cull', code: CULL_WGSL });
@@ -417,6 +428,8 @@ export class PureWebGpuRenderer {
 
     this.genPipeline = device.createComputePipeline({ label: 'gen.pipe', layout: 'auto', compute: { module: genMod, entryPoint: 'generateBatches' } });
     this.genVirtualPipeline = device.createComputePipeline({ label: 'genVirt.pipe', layout: 'auto', compute: { module: genVirtMod, entryPoint: 'generateVirtualPages' } });
+    this.genImageWorldPipeline = device.createComputePipeline({ label: 'genImageWorld.pipe', layout: 'auto', compute: { module: genIwMod, entryPoint: 'generateImageWorldPages' } });
+    this.activeVirtGenPipeline = this.genVirtualPipeline;
     this.hizDown0Pipeline = device.createComputePipeline({ label: 'hiz0.pipe', layout: 'auto', compute: { module: hiz0Mod, entryPoint: 'hizDown0' } });
     this.hizDown1Pipeline = device.createComputePipeline({ label: 'hiz1.pipe', layout: 'auto', compute: { module: hiz1Mod, entryPoint: 'hizDown1' } });
     this.cullPipeline = device.createComputePipeline({ label: 'cull.pipe', layout: 'auto', compute: { module: cullMod, entryPoint: 'cullBatches' } });
@@ -859,44 +872,41 @@ export class PureWebGpuRenderer {
 
     this.ensureSurfelBuffer(prof.maxSurfels);
 
-    // Allocate fixed page-local SoA arenas guarded by out-of-memory error scope (Claude P1-1!)
+    // Allocate fixed page-local SoA arenas guarded by out-of-memory error scope (P2: build bind groups AFTER popErrorScope!)
     this.device.pushErrorScope('out-of-memory');
-    const arenas: VirtualArenaGpu[] = [];
+    const rawArenas: Array<{ arenaIndex: number; slotCapacity: number; phiBuf: GPUBuffer; anBuf: GPUBuffer }> = [];
     for (let a = 0; a < cache.arenaCount; a++) {
       const slotsHere = Math.min(ARENA_SLOTS, cache.maxSlots - a * ARENA_SLOTS);
       const streamBytes = slotsHere * BATCH_SIZE * 4;
       const phiBuf = this.device.createBuffer({ label: `vArena${a}.phi`, size: streamBytes, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
       const anBuf = this.device.createBuffer({ label: `vArena${a}.an`, size: streamBytes, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
-      const genBindGroup = this.device.createBindGroup({
+      rawArenas.push({ arenaIndex: a, slotCapacity: slotsHere, phiBuf, anBuf });
+    }
+    const arenaOom = await this.device.popErrorScope();
+    if (arenaOom) {
+      for (const a of rawArenas) { a.phiBuf.destroy(); a.anBuf.destroy(); }
+      this.destroyVirtualResources();
+      return this.loadResidentProfile('air-m5', onProgress);
+    }
+    this.activeVirtGenPipeline = this.genVirtualPipeline;
+    this.virtualArenas = rawArenas.map((a) => ({
+      ...a,
+      genBindGroup: this.device.createBindGroup({
         layout: this.genVirtualPipeline.getBindGroupLayout(0),
         entries: [
           { binding: 0, resource: { buffer: this.virtGenParamsBuf } },
           { binding: 1, resource: { buffer: this.virtGenJobsBuf } },
-          { binding: 2, resource: { buffer: this.virtNodesBuf } },
-          { binding: 3, resource: { buffer: this.primTableBuf } },
-          { binding: 4, resource: { buffer: phiBuf } },
+          { binding: 2, resource: { buffer: this.virtNodesBuf! } },
+          { binding: 3, resource: { buffer: this.primTableBuf! } },
+          { binding: 4, resource: { buffer: a.phiBuf } },
           { binding: 5, resource: { buffer: this.dummyPloBuf } },
-          { binding: 6, resource: { buffer: anBuf } },
+          { binding: 6, resource: { buffer: a.anBuf } },
         ],
-      });
-      arenas.push({
-        arenaIndex: a,
-        slotCapacity: slotsHere,
-        phiBuf,
-        anBuf,
-        genBindGroup,
-        rasterDepthBindGroup: null,
-        rasterIdBindGroup: null,
-        splatBuildBindGroup: null,
-      });
-    }
-    const arenaOom = await this.device.popErrorScope();
-    if (arenaOom) {
-      for (const a of arenas) { a.phiBuf.destroy(); a.anBuf.destroy(); }
-      this.destroyVirtualResources();
-      return this.loadResidentProfile('air-m5', onProgress);
-    }
-    this.virtualArenas = arenas;
+      }),
+      rasterDepthBindGroup: null,
+      rasterIdBindGroup: null,
+      splatBuildBindGroup: null,
+    }));
 
     // Reserve -> Fill -> Publish order (Claude Q1a!): materialize pinned L0+L1 BEFORE publishing pageTable!
     onProgress?.(0.55, 'Materializing pinned L0/L1 bayfront overview pages on GPU...');
@@ -939,6 +949,246 @@ export class PureWebGpuRenderer {
     };
   }
 
+  /**
+   * Loads ANY single photograph + depth map (`ImageWorldGpuPayload`) as a 5.00 Billion Canonical
+   * Point Virtual Octree streamed on demand through the exact same GPU LRU VRAM Page Cache,
+   * LDI disocclusion synthesis, 3D micro-detail generator, 2D Gaussian Surfels & EDL pipeline!
+   */
+  async loadImageWorld(
+    payload: ImageWorldGpuPayload,
+    onProgress?: (fraction: number, statusText: string) => void,
+  ): Promise<{ totalPoints: number; genMs: number; vramMb: number; shardCount: number }> {
+    const epoch = ++this.genEpoch;
+    this.isGenerating = true;
+    this.genProgress = 0.08;
+    this.customCloudLabel = `${payload.title} · 5.0B Photo World`;
+    this.hasPrevHiz = false;
+    this.resetTimingEma();
+
+    this.destroyShards();
+    this.destroyVirtualResources();
+    await this.device.queue.onSubmittedWorkDone();
+
+    const t0 = performance.now();
+    const tree = payload.octree;
+    const prof = HARDWARE_PROFILES['virtual-5b'];
+    const maxStreamBytes = Math.min(this.device.limits.maxStorageBufferBindingSize, this.device.limits.maxBufferSize, 512 * 1024 * 1024);
+
+    // Choose adaptive GPU LRU page cache slots (same safe scaling from RTX 5090 down to phones!)
+    const candidates =
+      this.gpuInfo.recommendedProfile === 'pc-ultra'
+        ? [65_536, 32_768, 16_384]
+        : this.gpuInfo.recommendedProfile === 'm3-max'
+          ? [32_768, 16_384, 8_192]
+          : this.gpuInfo.recommendedProfile === 'air-m5'
+            ? [8_192, 4_096]
+            : [2_048];
+    let chosenSlots = candidates[candidates.length - 1];
+    for (const c of candidates) {
+      const bytes = c * BATCH_SIZE * 8 + 140 * 1024 * 1024;
+      if (bytes <= 1.2 * 1024 * 1024 * 1024) {
+        chosenSlots = c;
+        break;
+      }
+      const ok = await probeVramAllocation(this.device, bytes, Math.min(maxStreamBytes, 512 * 1024 * 1024));
+      await this.device.queue.onSubmittedWorkDone();
+      if (ok) {
+        chosenSlots = c;
+        break;
+      }
+    }
+    if (epoch !== this.genEpoch) {
+      return { totalPoints: this.totalPoints, genMs: 0, vramMb: this.vramMb, shardCount: 0 };
+    }
+
+    onProgress?.(0.32, `Uploading LDI photo & 16-bit depth textures (${payload.colorWidth}×${payload.colorHeight})...`);
+    const cache = new VirtualPageCache(tree, chosenSlots, getWasmCoreSync());
+    this.virtualCache = cache;
+    this.compiledScene = null;
+    this.activeProfileId = 'virtual-5b';
+    this.activeBytesPerPoint = 8;
+    this.activeProfileLabel = `Photo 5.0B (${payload.title.slice(0, 18)})`;
+
+    // Upload Photo World uniform params & 3 compact GPU textures (fgColor, bgColor LDI, depthLdi RGBA32F)
+    this.iwParamsBuf = this.device.createBuffer({
+      label: 'iw.params',
+      size: payload.paramsF32.byteLength,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+    this.device.queue.writeBuffer(this.iwParamsBuf, 0, payload.paramsF32 as Float32Array<ArrayBuffer>);
+
+    this.iwFgColorTex = this.device.createTexture({
+      label: 'iw.fgColor',
+      size: [payload.colorWidth, payload.colorHeight, 1],
+      format: 'rgba8unorm',
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+    });
+    this.device.queue.writeTexture(
+      { texture: this.iwFgColorTex },
+      payload.fgColorRgba as Uint8Array<ArrayBuffer>,
+      { bytesPerRow: payload.colorWidth * 4, rowsPerImage: payload.colorHeight },
+      [payload.colorWidth, payload.colorHeight, 1],
+    );
+
+    this.iwBgColorTex = this.device.createTexture({
+      label: 'iw.bgColor',
+      size: [payload.colorWidth, payload.colorHeight, 1],
+      format: 'rgba8unorm',
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+    });
+    this.device.queue.writeTexture(
+      { texture: this.iwBgColorTex },
+      payload.bgColorRgba as Uint8Array<ArrayBuffer>,
+      { bytesPerRow: payload.colorWidth * 4, rowsPerImage: payload.colorHeight },
+      [payload.colorWidth, payload.colorHeight, 1],
+    );
+
+    this.iwDepthLdiTex = this.device.createTexture({
+      label: 'iw.depthLdi',
+      size: [payload.depthWidth, payload.depthHeight, 1],
+      format: 'rgba32float',
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+    });
+    this.device.queue.writeTexture(
+      { texture: this.iwDepthLdiTex },
+      payload.depthLdiF32 as Float32Array<ArrayBuffer>,
+      { bytesPerRow: payload.depthWidth * 16, rowsPerImage: payload.depthHeight },
+      [payload.depthWidth, payload.depthHeight, 1],
+    );
+
+    // Upload 64-byte VirtualNode octree + pageTable + slotHeaders + indirect buffers
+    this.batchHeaderBuf?.destroy();
+    this.batchHeaderBuf = this.device.createBuffer({
+      label: 'iw.slotHeaders',
+      size: cache.slotHeadersBuf.byteLength,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    });
+    this.virtNodesBuf = this.device.createBuffer({
+      label: 'iw.nodes',
+      size: tree.nodeBuffer.byteLength,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    });
+    this.device.queue.writeBuffer(this.virtNodesBuf, 0, tree.nodeBuffer);
+
+    this.virtPageTableBuf = this.device.createBuffer({
+      label: 'iw.pageTable',
+      size: cache.pageTableU32.byteLength,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    });
+    this.virtVisListAllBuf = this.device.createBuffer({
+      label: 'iw.visListAll',
+      size: cache.arenaCount * ARENA_SLOTS * 16,
+      usage: GPUBufferUsage.STORAGE,
+    });
+    this.virtIndirectAndCountersBuf = this.device.createBuffer({
+      label: 'iw.indirectCounters',
+      size: 72 * 4,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
+    });
+    this.virtReqRingBuf = this.device.createBuffer({
+      label: 'iw.reqRing',
+      size: MAX_VIRT_REQS * 8,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
+    });
+    const touchBytes = Math.max(16, Math.ceil(cache.maxSlots / 32) * 4);
+    this.virtTouchBitsBuf = this.device.createBuffer({
+      label: 'iw.touchBits',
+      size: touchBytes,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
+    });
+    this.virtTouchReadBuf?.destroy();
+    this.virtTouchReadBuf = this.device.createBuffer({
+      label: 'iw.touchRead',
+      size: touchBytes,
+      usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+    });
+
+    this.ensureSurfelBuffer(prof.maxSurfels);
+
+    this.device.pushErrorScope('out-of-memory');
+    const rawArenas: Array<{ arenaIndex: number; slotCapacity: number; phiBuf: GPUBuffer; anBuf: GPUBuffer }> = [];
+    for (let a = 0; a < cache.arenaCount; a++) {
+      const slotsHere = Math.min(ARENA_SLOTS, cache.maxSlots - a * ARENA_SLOTS);
+      const streamBytes = slotsHere * BATCH_SIZE * 4;
+      const phiBuf = this.device.createBuffer({ label: `iwArena${a}.phi`, size: streamBytes, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+      const anBuf = this.device.createBuffer({ label: `iwArena${a}.an`, size: streamBytes, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+      rawArenas.push({ arenaIndex: a, slotCapacity: slotsHere, phiBuf, anBuf });
+    }
+    const arenaOom = await this.device.popErrorScope();
+    if (arenaOom) {
+      for (const a of rawArenas) { a.phiBuf.destroy(); a.anBuf.destroy(); }
+      this.destroyVirtualResources();
+      throw new Error('Insufficient VRAM for Photo World GPU page pool');
+    }
+
+    const fgView = this.iwFgColorTex.createView();
+    const bgView = this.iwBgColorTex.createView();
+    const dView = this.iwDepthLdiTex.createView();
+    this.activeVirtGenPipeline = this.genImageWorldPipeline;
+    this.virtualArenas = rawArenas.map((a) => ({
+      ...a,
+      genBindGroup: this.device.createBindGroup({
+        layout: this.genImageWorldPipeline.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: this.virtGenParamsBuf } },
+          { binding: 1, resource: { buffer: this.virtGenJobsBuf } },
+          { binding: 2, resource: { buffer: this.virtNodesBuf! } },
+          { binding: 3, resource: { buffer: this.iwParamsBuf! } },
+          { binding: 4, resource: { buffer: a.phiBuf } },
+          { binding: 5, resource: { buffer: this.dummyPloBuf } },
+          { binding: 6, resource: { buffer: a.anBuf } },
+          { binding: 7, resource: fgView },
+          { binding: 8, resource: bgView },
+          { binding: 9, resource: dView },
+        ],
+      }),
+      rasterDepthBindGroup: null,
+      rasterIdBindGroup: null,
+      splatBuildBindGroup: null,
+    }));
+
+    // Reserve -> Fill -> Publish pinned L0+L1 pages on GPU BEFORE publishing pageTable!
+    onProgress?.(0.65, `Materializing 5.00B photo world overview pages on GPU...`);
+    const init = cache.allocateInitialPinnedPages();
+    this.device.queue.writeBuffer(this.batchHeaderBuf, 0, cache.slotHeadersBuf);
+    await this.dispatchVirtualFillJobs(init.jobs, true);
+    this.device.queue.writeBuffer(this.virtPageTableBuf, 0, cache.pageTableU32);
+
+    const tauF32 = new Float32Array([1.15]);
+    const tauU32 = new Uint32Array(tauF32.buffer)[0];
+    this.device.queue.writeBuffer(
+      this.virtCullParamsBuf,
+      0,
+      new Uint32Array([tree.nodeCount, MAX_VIRT_REQS, ARENA_SLOTS, tauU32]),
+    );
+
+    this.totalPoints = tree.canonicalPoints;
+    this.totalBatches = tree.nodeCount;
+    this.vramMb =
+      (cache.maxSlots * BATCH_SIZE * 8 +
+        tree.nodeBuffer.byteLength +
+        cache.pageTableU32.byteLength +
+        cache.slotHeadersBuf.byteLength +
+        payload.fgColorRgba.byteLength * 2 +
+        payload.depthLdiF32.byteLength) /
+      (1024 * 1024);
+    this.genMs = performance.now() - t0;
+    this.isGenerating = false;
+    this.genProgress = 1;
+    this.virtPagesInWindow = init.jobs.length;
+    this.virtRateWindowStart = performance.now();
+    this.ensureScreenResources();
+    this.rebuildScreenDependentBindGroups();
+    onProgress?.(1, `${payload.title} ready in ${this.genMs.toFixed(0)} ms (5.00B canonical pts)`);
+
+    return {
+      totalPoints: this.totalPoints,
+      genMs: this.genMs,
+      vramMb: this.vramMb,
+      shardCount: this.virtualArenas.length,
+    };
+  }
+
   private async dispatchVirtualFillJobs(jobs: VirtualPageFillJob[], waitDone: boolean): Promise<void> {
     if (jobs.length === 0 || !this.virtualCache) return;
     // Group fill jobs by arena so each arena dispatches in clean chunks <= MAX_VIRT_JOBS_PER_DISPATCH
@@ -969,7 +1219,7 @@ export class PureWebGpuRenderer {
 
         const enc = this.device.createCommandEncoder({ label: 'virtFill' });
         const pass = enc.beginComputePass();
-        pass.setPipeline(this.genVirtualPipeline);
+        pass.setPipeline(this.activeVirtGenPipeline);
         pass.setBindGroup(0, arena.genBindGroup);
         pass.dispatchWorkgroups(chunk.length);
         pass.end();
@@ -1213,9 +1463,19 @@ export class PureWebGpuRenderer {
     this.virtReqRingBuf = null;
     this.virtTouchBitsBuf = null;
     this.virtTouchReadBuf = null;
+    try { this.virtCountersReadBuf.unmap(); } catch {}
+    try { this.virtReqReadBuf.unmap(); } catch {}
     this.virtCullBindGroup = null;
     this.virtualCache = null;
     this.virtReadPending = false;
+    this.iwParamsBuf?.destroy();
+    this.iwFgColorTex?.destroy();
+    this.iwBgColorTex?.destroy();
+    this.iwDepthLdiTex?.destroy();
+    this.iwParamsBuf = null;
+    this.iwFgColorTex = null;
+    this.iwBgColorTex = null;
+    this.iwDepthLdiTex = null;
   }
 
   private ensureSurfelBuffer(capacity: number): void {
@@ -1650,7 +1910,8 @@ export class PureWebGpuRenderer {
     this.frameF32[80] = config.utmOrigin[0]; this.frameF32[81] = config.utmOrigin[1]; this.frameF32[82] = config.utmOrigin[2]; this.frameF32[83] = config.simulateFloat32Jitter ? 1.0 : 0.0;
     this.frameF32[84] = this.width; this.frameF32[85] = this.height; this.frameF32[86] = projScaleY; this.frameF32[87] = prof.lodDensity;
 
-    this.frameU32[88] = ((COLOR_MODE_MAP[config.colorMode] ?? 0) | (frameTag << 16)) >>> 0;
+    const photoExtFlag = this.iwFgColorTex !== null || this.customCloudLabel !== null ? 0x100 : 0;
+    this.frameU32[88] = ((COLOR_MODE_MAP[config.colorMode] ?? 0) | photoExtFlag | (frameTag << 16)) >>> 0;
     this.frameU32[89] = config.edlEnabled ? 1 : 0;
     this.frameU32[90] = config.lodEnabled ? 1 : 0;
     this.frameU32[91] = config.holeFillEnabled ? 1 : 0;
@@ -1682,11 +1943,15 @@ export class PureWebGpuRenderer {
     const tsW = (b: number, e: number) =>
       recordTs && this.tsQuerySet ? { timestampWrites: { querySet: this.tsQuerySet, beginningOfPassWriteIndex: b, endOfPassWriteIndex: e } } : {};
 
+    if (frameTag === 1) {
+      this.needWinGbufClear = true;
+    }
     if (hasScene && this.depthBuf && this.winGbuf && this.depthTex && this.splatAccumTex) {
-      // ONLY clear depthBuf (5 MB); clear winGbuf once every 65,534 frames on frameTag wrap (Claude P1-3!)
+      // ONLY clear depthBuf (5 MB); clear winGbuf on first rendered frame of each 65,534-frame cycle (Phase 3 P2!)
       enc.clearBuffer(this.depthBuf);
-      if (frameTag === 1) {
+      if (this.needWinGbufClear) {
         enc.clearBuffer(this.winGbuf);
+        this.needWinGbufClear = false;
       }
 
       if (isVirtual && this.virtualCache && this.virtCullBindGroup && this.virtIndirectAndCountersBuf && this.virtTouchBitsBuf) {
@@ -1759,7 +2024,15 @@ export class PureWebGpuRenderer {
         }
 
         // Async non-blocking LRU request & touch readback every 2 frames
-        if (!this.virtReadPending && (this.frameCounter % 2 === 0) && this.virtReqRingBuf && this.virtTouchReadBuf) {
+        if (
+          !this.virtReadPending &&
+          (this.frameCounter % 2 === 0) &&
+          this.virtReqRingBuf &&
+          this.virtTouchReadBuf &&
+          this.virtCountersReadBuf.mapState === 'unmapped' &&
+          this.virtReqReadBuf.mapState === 'unmapped' &&
+          this.virtTouchReadBuf.mapState === 'unmapped'
+        ) {
           enc.copyBufferToBuffer(this.virtIndirectAndCountersBuf, 64 * 4, this.virtCountersReadBuf, 0, 32);
           enc.copyBufferToBuffer(this.splatIndirectBuf, 0, this.virtCountersReadBuf, 32, 16);
           enc.copyBufferToBuffer(this.virtReqRingBuf, 0, this.virtReqReadBuf, 0, MAX_VIRT_REQS * 8);
@@ -1965,17 +2238,19 @@ export class PureWebGpuRenderer {
 
         // O(1) LRU touch + top-SSE sibling-group allocation/eviction (accelerated by Rust WASM when active!)
         const { jobs, dirtyNodes } = cacheRef.tickFromGpu(touchCopy, reqCopy, reqCount, 384, curFrame);
-        if (jobs.length > 0 && this.batchHeaderBuf && this.virtPageTableBuf) {
+        if (jobs.length > 0 && this.batchHeaderBuf) {
           // Write updated slot headers (only newly allocated slots!)
           for (const j of jobs) {
             const byteOff = j.slotIdx * BATCH_HEADER_STRIDE_U32 * 4;
             this.device.queue.writeBuffer(this.batchHeaderBuf, byteOff, cacheRef.slotHeadersBuf, byteOff, BATCH_HEADER_STRIDE_U32 * 4);
           }
-          // Materialize points into the newly allocated VRAM slots BEFORE flipping pageTable bits so cull NEVER reads uninitialized slots!
+          // Materialize points into the newly allocated VRAM slots BEFORE flipping pageTable bits!
           void this.dispatchVirtualFillJobs(jobs, false);
-
-          // Update dirty pageTable entries (single contiguous range if small, else per-entry writes)
-          if (dirtyNodes.length <= 64) {
+          this.virtPagesInWindow += jobs.length;
+        }
+        // Phase 3 P0-2 fix: ALWAYS upload dirty pageTable entries whenever dirtyNodes.length > 0 (even when jobs.length === 0!)
+        if (dirtyNodes.length > 0 && this.virtPageTableBuf) {
+          if (dirtyNodes.length <= 128) {
             const tmp = new Uint32Array(1);
             for (const nId of dirtyNodes) {
               tmp[0] = cacheRef.pageTableU32[nId];
@@ -1997,8 +2272,6 @@ export class PureWebGpuRenderer {
               this.device.queue.writeBuffer(this.virtPageTableBuf, 0, cacheRef.pageTableU32);
             }
           }
-
-          this.virtPagesInWindow += jobs.length;
         }
         const elapsed = performance.now() - this.virtRateWindowStart;
         if (elapsed >= 500) {
@@ -2006,7 +2279,12 @@ export class PureWebGpuRenderer {
           this.virtPagesInWindow = 0;
           this.virtRateWindowStart = performance.now();
         }
-      }).catch(() => { this.virtReadPending = false; });
+      }).catch(() => {
+        try { this.virtCountersReadBuf.unmap(); } catch {}
+        try { this.virtReqReadBuf.unmap(); } catch {}
+        try { touchReadRef.unmap(); } catch {}
+        this.virtReadPending = false;
+      });
     }
 
     // Async 12-slot per-pass GPU timestamp readback

@@ -26,6 +26,9 @@ import {
 import { MARINA_SURVEY_ORIGIN } from './sceneSpec';
 import { getWasmCoreSync } from './wasmCore';
 import { PureWebGpuRenderer, WebGpuUnavailableError } from './webgpuRenderer';
+import { FirstPersonController, type MovementMode } from './firstPersonControls';
+import { IMAGE_WORLD_PRESETS, loadPresetImageWorld, type ImageWorldGpuPayload } from './imageWorld';
+import { generateImageWorldFromFile, type DepthBackendChoice } from './depthPipeline';
 
 export type SimplifiedTool = 'inspect' | 'measure' | 'draft' | 'plane-ransac' | 'slice';
 export type CameraPresetId = 'overview' | 'viaduct' | 'rotunda';
@@ -59,6 +62,9 @@ export interface WorkbenchSnapshot {
   loadingProgress: number;
   loadingLabel: string;
   webgpuError: string | null;
+  movementMode: MovementMode;
+  activeImageWorldId: string | null;
+  activeImageWorldTitle: string | null;
 }
 
 export type WorkbenchListener = (snapshot: WorkbenchSnapshot) => void;
@@ -70,7 +76,11 @@ export type WorkbenchListener = (snapshot: WorkbenchSnapshot) => void;
 export class LidarCadWorkbench {
   readonly canvas: HTMLCanvasElement;
   readonly camera: CadCamera;
+  readonly fp: FirstPersonController;
   private renderer: PureWebGpuRenderer | null = null;
+  private lastLoopTs = performance.now();
+  activeImageWorldId: string | null = null;
+  activeImageWorldTitle: string | null = null;
 
   origin: SurveyOrigin = { ...MARINA_SURVEY_ORIGIN };
   tool: SimplifiedTool = 'inspect';
@@ -176,6 +186,16 @@ export class LidarCadWorkbench {
     this.camera = new CadCamera();
     this.camera.near = 0.2;
     this.camera.far = 600;
+    this.fp = new FirstPersonController(canvas, this.camera, (m) => {
+      if (m === 'walk') {
+        this.statusMessage = 'Earth First-Person Walk — Click canvas to mouse-look · WASD move · Shift run · Space jump (2×Space Fly) · Esc release.';
+      } else if (m === 'fly') {
+        this.statusMessage = 'Earth First-Person Fly — WASD steer · Shift boost (up to 88 m/s) · Q up · E descend to land · F Walk · Esc release.';
+      } else {
+        this.statusMessage = 'CAD Orbit Controls — LMB Orbit · RMB/Shift Pan · Scroll Zoom · Drop .LAS/.PLY or any photo.';
+      }
+      this.notify(true);
+    });
     this.setCameraPreset('overview');
     this.seedInitialDeliverables();
     this.attachPointerHandlers();
@@ -192,13 +212,21 @@ export class LidarCadWorkbench {
         this.statusMessage = lostMsg;
         this.notify(true);
       });
-      const urlProfile = new URLSearchParams(window.location.search).get('profile') as HardwareProfileId | null;
+      const qs = new URLSearchParams(window.location.search);
+      const urlWorld = qs.get('world');
+      const urlProfile = qs.get('profile') as HardwareProfileId | null;
+      this.telemetry.gpuName = this.renderer.gpuInfo.displayLabel;
+
+      if (urlWorld && IMAGE_WORLD_PRESETS.some((p) => p.id === urlWorld)) {
+        await this.loadImageWorldPreset(urlWorld);
+        return;
+      }
+
       const chosen: HardwareProfileId =
         (urlProfile && urlProfile in HARDWARE_PROFILES ? urlProfile : null) ??
         profileOverride ??
         this.renderer.gpuInfo.recommendedProfile;
 
-      this.telemetry.gpuName = this.renderer.gpuInfo.displayLabel;
       await this.setProfile(chosen);
     } catch (err) {
       const msg = err instanceof WebGpuUnavailableError || err instanceof Error
@@ -269,6 +297,9 @@ export class LidarCadWorkbench {
       loadingProgress: this.loadingProgress,
       loadingLabel: this.loadingLabel,
       webgpuError: this.webgpuError,
+      movementMode: this.fp.mode,
+      activeImageWorldId: this.activeImageWorldId,
+      activeImageWorldTitle: this.activeImageWorldTitle,
     };
   }
 
@@ -283,8 +314,14 @@ export class LidarCadWorkbench {
   private startLoop(): void {
     const frame = () => {
       if (this.disposed) return;
-      // Smooth OrbitControls-style inertial damping after pointer/touch release
-      if (this.activePointers.size === 0 && (Math.abs(this.velYaw) > 1e-4 || Math.abs(this.velPitch) > 1e-4)) {
+      const now = performance.now();
+      const dt = (now - this.lastLoopTs) * 0.001;
+      this.lastLoopTs = now;
+
+      if (this.fp.isActive()) {
+        this.fp.step(dt);
+      } else if (this.activePointers.size === 0 && (Math.abs(this.velYaw) > 1e-4 || Math.abs(this.velPitch) > 1e-4)) {
+        // Smooth OrbitControls-style inertial damping after pointer/touch release
         this.camera.orbitAround(this.velYaw, this.velPitch, null);
         this.velYaw *= 0.86;
         this.velPitch *= 0.86;
@@ -305,10 +342,90 @@ export class LidarCadWorkbench {
     this.rafId = requestAnimationFrame(frame);
   }
 
+  // ---- Earth First-Person Walk/Fly & 5.0B Image-to-World Controls ----
+
+  setMovementMode(mode: MovementMode): void {
+    if (mode === 'orbit') {
+      this.fp.exitToOrbit();
+    } else if (this.fp.mode === 'orbit') {
+      this.fp.enterFromOrbit(mode);
+    } else {
+      this.fp.setMode(mode);
+    }
+    this.notify(true);
+  }
+
+  async loadImageWorldPreset(presetId: string): Promise<void> {
+    if (!this.renderer) return;
+    const preset = IMAGE_WORLD_PRESETS.find((p) => p.id === presetId) ?? IMAGE_WORLD_PRESETS[0];
+    try {
+      this.loadingProgress = 0.08;
+      this.loadingLabel = `Loading ${preset.title} (5.00B Photo World)...`;
+      this.statusMessage = `Loading ${preset.title} color + 16-bit Depth Anything V2 map...`;
+      this.notify(true);
+      const payload = await loadPresetImageWorld(preset);
+      await this.activateImageWorld(payload);
+    } catch (err) {
+      this.loadingLabel = '';
+      this.loadingProgress = 1;
+      this.statusMessage = `Failed to load Photo World: ${err instanceof Error ? err.message : String(err)}`;
+      this.notify(true);
+    }
+  }
+
+  async uploadPhotoToWorld(file: File, backend: DepthBackendChoice = 'auto'): Promise<void> {
+    if (!this.renderer) return;
+    try {
+      this.loadingProgress = 0.06;
+      this.loadingLabel = `Analyzing ${file.name}...`;
+      this.statusMessage = `Generating 5.00B point world from ${file.name}...`;
+      this.notify(true);
+      const payload = await generateImageWorldFromFile(file, backend, (ev) => {
+        this.loadingProgress = Math.min(0.88, ev.progress);
+        this.loadingLabel = ev.label;
+        this.statusMessage = ev.label;
+        this.notify(true);
+      });
+      await this.activateImageWorld(payload);
+    } catch (err) {
+      this.loadingLabel = '';
+      this.loadingProgress = 1;
+      this.statusMessage = `Photo-to-World failed: ${err instanceof Error ? err.message : String(err)}`;
+      this.notify(true);
+    }
+  }
+
+  private async activateImageWorld(payload: ImageWorldGpuPayload): Promise<void> {
+    if (!this.renderer) return;
+    const res = await this.renderer.loadImageWorld(payload, (frac, text) => {
+      this.loadingProgress = 0.88 + frac * 0.12;
+      this.loadingLabel = text;
+      this.notify(true);
+    });
+    this.activeImageWorldId = payload.id;
+    this.activeImageWorldTitle = payload.title;
+    this.config.colorMode = 'rgb';
+    this.config.edlEnabled = true;
+    this.config.edlStrength = 0.42;
+    this.fp.setGround(payload.ground);
+    // Drop the player right INSIDE the original photograph at exact capture pose in Walk mode!
+    this.fp.spawnAt(payload.spawnPos, payload.spawnYaw, payload.spawnPitch, payload.fovRad, 'walk');
+    this.loadingProgress = 1;
+    this.loadingLabel = '';
+    this.statusMessage = `${payload.title} · 5.00B canonical pts (${payload.modelLabel}) in ${res.genMs.toFixed(0)} ms — Click to look, WASD to walk into the photo, 2×Space to Fly!`;
+    this.notify(true);
+  }
+
   // ---- Profile, Render Mode & Scene Controls ----
 
   async setProfile(profileId: HardwareProfileId): Promise<void> {
     if (!this.renderer) return;
+    this.activeImageWorldId = null;
+    this.activeImageWorldTitle = null;
+    this.fp.setGround({ heightAt: () => 0 });
+    if (this.fp.isActive()) this.fp.exitToOrbit();
+    this.config.edlStrength = 0.72;
+    if (this.config.colorMode === 'rgb') this.config.colorMode = 'solarpunk';
     const prof = HARDWARE_PROFILES[profileId];
     this.loadingProgress = 0.02;
     this.loadingLabel = `Materializing ${prof.shortLabel}...`;
@@ -639,9 +756,13 @@ export class LidarCadWorkbench {
     if (!this.renderer) return;
     this.statusMessage = 'Generating surfel-initialized 3DGS .PLY (SH0, tangent discs) from GPU point store...';
     this.notify(true);
-    const blob = await this.renderer.export3dgsPlyAsync(4000);
+    const blob = await this.renderer.export3dgsPlyAsync(4000, [
+      this.origin.easting,
+      this.origin.northing,
+      this.origin.elevation,
+    ]);
     this.downloadBlob(blob, 'mach9-solarpunk-surfels-3dgs.ply');
-    this.statusMessage = 'Exported Surfel-Initialized 3DGS .PLY (SH0, untrained — ready for gsplat / SuperSplat / Postshot).';
+    this.statusMessage = 'Exported binary 3DGS .PLY (SH0, untrained — ready for gsplat / SuperSplat / Postshot).';
     this.notify(true);
   }
 
@@ -674,6 +795,7 @@ export class LidarCadWorkbench {
     };
 
     this.canvas.addEventListener('pointerdown', (e) => {
+      if (this.fp.isActive()) return;
       try { this.canvas.setPointerCapture(e.pointerId); } catch {}
       this.activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY, pointerType: e.pointerType });
       this.velYaw = 0;
@@ -694,6 +816,7 @@ export class LidarCadWorkbench {
     });
 
     this.canvas.addEventListener('pointermove', (e) => {
+      if (this.fp.isActive()) return;
       const rect = this.canvas.getBoundingClientRect();
       const ox = e.clientX - rect.left;
       const oy = e.clientY - rect.top;
@@ -787,6 +910,7 @@ export class LidarCadWorkbench {
     this.canvas.addEventListener(
       'wheel',
       (e) => {
+        if (this.fp.isActive()) return;
         e.preventDefault();
         // Smooth dolly for both mouse wheel & trackpad pinch (ctrlKey)
         const scale = e.ctrlKey ? 2.6 : 1.0;
@@ -795,12 +919,17 @@ export class LidarCadWorkbench {
       { passive: false },
     );
 
-    // Drag & drop real .las / .ply / .xyz files directly onto the viewport
+    // Drag & drop real .las/.ply/.xyz point clouds OR any photo (.jpg/.png/.webp) directly onto the viewport!
     this.canvas.addEventListener('dragover', (e) => e.preventDefault());
     this.canvas.addEventListener('drop', (e) => {
       e.preventDefault();
       const file = e.dataTransfer?.files?.[0];
-      if (file) void this.importPointCloudFile(file);
+      if (!file) return;
+      if (file.type.startsWith('image/') || /\.(png|jpe?g|webp|avif)$/i.test(file.name)) {
+        void this.uploadPhotoToWorld(file, 'auto');
+      } else {
+        void this.importPointCloudFile(file);
+      }
     });
   }
 
@@ -892,6 +1021,24 @@ export class LidarCadWorkbench {
     if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement || e.target instanceof HTMLSelectElement) {
       return;
     }
+    if ((e.key === 'f' || e.key === 'F') && !e.repeat && !this.fp.isActive()) {
+      this.setMovementMode('walk');
+      return;
+    }
+    if (e.key === 'Tab') {
+      e.preventDefault();
+      this.setMovementMode(this.fp.isActive() ? 'orbit' : 'walk');
+      return;
+    }
+    if (this.fp.isActive()) {
+      if (e.key === 'r' || e.key === 'R') {
+        if (this.activeImageWorldId) {
+          this.fp.spawnAt([0, 0, 1.68], 0, -0.02, this.fp.baseFovRad, 'walk');
+          this.notify(true);
+        }
+      }
+      return;
+    }
     if (e.key === '1') this.setTool('inspect');
     else if (e.key === '2') this.setTool('measure');
     else if (e.key === '3') this.setTool('draft');
@@ -914,6 +1061,7 @@ export class LidarCadWorkbench {
     this.disposed = true;
     cancelAnimationFrame(this.rafId);
     window.removeEventListener('keydown', this.onKeyDown);
+    this.fp.dispose();
     this.renderer?.dispose();
   }
 }

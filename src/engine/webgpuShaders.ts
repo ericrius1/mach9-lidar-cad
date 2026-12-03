@@ -342,6 +342,14 @@ fn shadePointColor(
   if (mode == 4u) { return mix(vec3f(0.06, 0.11, 0.22), vec3f(0.96, 0.98, 1.0), pow(intensity, 0.82)); }
   if (mode == 5u) { return classColor(cls) * (0.62 + 0.38 * max(dot(n, normalize(vec3f(0.45, -0.35, 0.82))), 0.0)); }
 
+  let isPhotoOrExt = (u.flags0.x & 256u) != 0u;
+  if (isPhotoOrExt && (mode == 0u || mode == 1u)) {
+    // True photographic sRGB -> linear lighting with subtle micro-relief normal accent (zero Bayfront relighting!)
+    let linRgb = pow(clamp(baseRgb, vec3f(0.0), vec3f(1.0)), vec3f(2.05));
+    let relief = 0.92 + 0.14 * max(dot(n, normalize(vec3f(0.35, -0.65, 0.68))), 0.0);
+    return linRgb * relief * 1.18;
+  }
+
   if (mode == 1u) {
     let sunDir = normalize(vec3f(0.55, -0.42, 0.72));
     let ndl = max(dot(n, sunDir), 0.0);
@@ -864,6 +872,269 @@ fn generateVirtualPages(
 `;
 
 // =============================================================================
+// 1D. IMAGE-TO-WORLD 5.0B ON-DEMAND VIRTUAL PAGE GENERATOR (LDI + Micro-Detail + 360° Surround!)
+// =============================================================================
+export const GEN_IMAGE_WORLD_PAGES_WGSL = /* wgsl */ `
+${COMMON_WGSL}
+
+struct GenVirtParams {
+  jobCount: u32,
+  hasPlo: u32,
+  pad0: u32,
+  pad1: u32,
+};
+
+struct ImageWorldParams {
+  dims: vec4f,       // cw, ch, dw, dh
+  cam: vec4f,        // tanHalfX, tanHalfY, eyeZ, farM
+  skyZenith: vec4f,  // rgb, nearM
+  skyHorizon: vec4f, // rgb, aspect
+  groundCol: vec4f,  // rgb, 0
+  foliageCol: vec4f, // rgb, 0
+  accentCol: vec4f,  // rgb, 0
+  extra: vec4f,      // 0, 0, 0, 0
+};
+
+@group(0) @binding(0) var<uniform> vp: GenVirtParams;
+@group(0) @binding(1) var<storage, read> jobs: array<vec4u>;
+@group(0) @binding(2) var<storage, read> nodes: array<VirtualNode>;
+@group(0) @binding(3) var<uniform> iw: ImageWorldParams;
+@group(0) @binding(4) var<storage, read_write> outPhi: array<u32>;
+@group(0) @binding(5) var<storage, read_write> outPlo: array<u32>;
+@group(0) @binding(6) var<storage, read_write> outAN: array<u32>;
+@group(0) @binding(7) var fgColorTex: texture_2d<f32>;
+@group(0) @binding(8) var bgColorTex: texture_2d<f32>;
+@group(0) @binding(9) var depthLdiTex: texture_2d<f32>;
+
+fn iwHash3(p: vec3f) -> f32 {
+  var q = fract(p * 0.1031);
+  q += dot(q, q.yzx + 33.33);
+  return fract((q.x + q.y) * q.z);
+}
+
+// Golden-ratio 3D R3 quasirandom sequence (identical Prefix-LOD uniformity to Bayfront generator!)
+fn iwR3Sequence(i: u32, seed: u32) -> vec3f {
+  let fi = f32(i) + 1.0;
+  let s1 = fract(f32(seed & 16383u) * 0.61803399);
+  let s2 = fract(f32((seed >> 7u) & 16383u) * 0.75487766);
+  let s3 = fract(f32((seed >> 14u) & 16383u) * 0.56984029);
+  return fract(vec3f(s1, s2, s3) + fi * vec3f(0.81917251, 0.67104361, 0.54970048));
+}
+
+fn iwNoise3(p: vec3f) -> f32 {
+  let i = floor(p);
+  let f = fract(p);
+  let u = f * f * (3.0 - 2.0 * f);
+  let n000 = iwHash3(i + vec3f(0.0, 0.0, 0.0));
+  let n100 = iwHash3(i + vec3f(1.0, 0.0, 0.0));
+  let n010 = iwHash3(i + vec3f(0.0, 1.0, 0.0));
+  let n110 = iwHash3(i + vec3f(1.0, 1.0, 0.0));
+  let n001 = iwHash3(i + vec3f(0.0, 0.0, 1.0));
+  let n101 = iwHash3(i + vec3f(1.0, 0.0, 1.0));
+  let n011 = iwHash3(i + vec3f(0.0, 1.0, 1.0));
+  let n111 = iwHash3(i + vec3f(1.0, 1.0, 1.0));
+  let nx00 = mix(n000, n100, u.x);
+  let nx10 = mix(n010, n110, u.x);
+  let nx01 = mix(n001, n101, u.x);
+  let nx11 = mix(n011, n111, u.x);
+  return mix(mix(nx00, nx10, u.y), mix(nx01, nx11, u.y), u.z);
+}
+
+// Bilinear textureLoad works on 100% of WebGPU devices (zero float32-filterable extension needed!)
+fn sampleTexBilinear(tex: texture_2d<f32>, uv: vec2f, dims: vec2f) -> vec4f {
+  let maxC = vec2i(i32(dims.x) - 1, i32(dims.y) - 1);
+  let fc = clamp(uv, vec2f(0.0), vec2f(0.9999)) * (dims - vec2f(1.0));
+  let c0 = vec2i(fc);
+  let c1 = min(c0 + vec2i(1, 1), maxC);
+  let t = fc - vec2f(c0);
+  let a = textureLoad(tex, c0, 0);
+  let b = textureLoad(tex, vec2i(c1.x, c0.y), 0);
+  let c = textureLoad(tex, vec2i(c0.x, c1.y), 0);
+  let d = textureLoad(tex, c1, 0);
+  return mix(mix(a, b, t.x), mix(c, d, t.x), t.y);
+}
+
+// Edge-aware nearest-safe depth lookup (prevents interpolating across foreground/background silhouettes!)
+fn sampleDepthEdgeAware(uv: vec2f, dims: vec2f) -> vec4f {
+  let maxC = vec2i(i32(dims.x) - 1, i32(dims.y) - 1);
+  let fc = clamp(uv, vec2f(0.0), vec2f(0.9999)) * (dims - vec2f(1.0));
+  let c0 = vec2i(fc);
+  let c1 = min(c0 + vec2i(1, 1), maxC);
+  let t = fc - vec2f(c0);
+  let a = textureLoad(depthLdiTex, c0, 0);
+  let b = textureLoad(depthLdiTex, vec2i(c1.x, c0.y), 0);
+  let c = textureLoad(depthLdiTex, vec2i(c0.x, c1.y), 0);
+  let d = textureLoad(depthLdiTex, c1, 0);
+  let zMin = min(min(a.x, b.x), min(c.x, d.x));
+  let zMax = max(max(a.x, b.x), max(c.x, d.x));
+  // Across sharp depth jumps (>14%), snap to nearest texel so zero rubber-sheet streaks span foreground -> background!
+  if ((zMax - zMin) > zMin * 0.14) {
+    let cn = clamp(vec2i(round(fc)), vec2i(0), maxC);
+    return textureLoad(depthLdiTex, cn, 0);
+  }
+  return mix(mix(a, b, t.x), mix(c, d, t.x), t.y);
+}
+
+fn surroundGroundZ(x: f32, y: f32) -> f32 {
+  let r = length(vec2f(x, y));
+  let ramp = clamp((r - 12.0) / 40.0, 0.0, 1.0);
+  let wave = sin(x * 0.032 + 0.5) * cos(y * 0.028 - 0.3) * 4.2
+           + sin(x * 0.078 - y * 0.064) * 1.65
+           + cos((x + y) * 0.015) * 3.1;
+  return wave * ramp;
+}
+
+@compute @workgroup_size(256)
+fn generateImageWorldPages(
+  @builtin(workgroup_id) wg: vec3u,
+  @builtin(local_invocation_id) lid: vec3u,
+) {
+  if (wg.x >= vp.jobCount) { return; }
+  let job = jobs[wg.x];
+  let nodeIdx = job.x;
+  let localSlot = job.z;
+  let nd = nodes[nodeIdx];
+  let origin = nd.origin;
+  let extent = nd.extent;
+  let count = nd.count;
+  let kind = nd.primAndLevel & 65535u; // 0 = Photo Frustum Tile, 1 = 360° Surround World Tile
+
+  let u0 = f32(nd.uvU & 65535u) * (1.0 / 65535.0);
+  let u1 = f32(nd.uvU >> 16u) * (1.0 / 65535.0);
+  let v0 = f32(nd.uvV & 65535u) * (1.0 / 65535.0);
+  let v1 = f32(nd.uvV >> 16u) * (1.0 / 65535.0);
+  let startInArena = localSlot * 8192u;
+  let seed = nodeIdx * 9973u + kind * 31u + 17u;
+
+  let cDims = iw.dims.xy;
+  let dDims = iw.dims.zw;
+  let tanX = iw.cam.x;
+  let tanY = iw.cam.y;
+  let eyeZ = iw.cam.z;
+  let farM = iw.cam.w;
+
+  for (var i = lid.x; i < count; i += 256u) {
+    let r = iwR3Sequence(i, seed);
+    let uu = mix(u0, u1, r.x);
+    let vv = mix(v0, v1, r.y);
+
+    var pos = vec3f(0.0);
+    var rgb = vec3f(0.5);
+    var norm = vec3f(0.0, 0.0, 1.0);
+    var matId = 0u;
+    var cls = 2u;
+    var uplight = 1u;
+
+    if (kind == 0u) {
+      // ---- HERO PHOTO FRUSTUM (3.8B canonical points with LDI Disocclusion + 3D Micro-Relief!) ----
+      let fgSample = sampleTexBilinear(fgColorTex, vec2f(uu, vv), cDims);
+      let bgSample = sampleTexBilinear(bgColorTex, vec2f(uu, vv), cDims);
+      let dLdi = sampleDepthEdgeAware(vec2f(uu, vv), dDims);
+
+      // On depth-discontinuity silhouettes (bgSample.a > 0.5), route 24% of points to the LDI disoccluded background layer!
+      let useBg = (bgSample.a > 0.5) && (r.z > 0.76) && (dLdi.w > dLdi.x * 1.18);
+      var zDepth = select(dLdi.x, dLdi.w, useBg);
+      rgb = select(fgSample.rgb, bgSample.rgb, useBg);
+      let detailWeight = fgSample.a;
+
+      // Unproject pinhole ray into Z-up world space (+Y = forward into photo, +X = right, +Z = up)
+      let ndcX = (uu - 0.5) * 2.0;
+      let ndcY = (0.5 - vv) * 2.0;
+      let dirRaw = vec3f(ndcX * tanX, 1.0, ndcY * tanY);
+
+      if (zDepth > farM * 1.08) {
+        // Sky pixel -> sit cleanly on the photo's far backdrop within node AABB (zero clipping streaks!)
+        let zSky = farM * 1.12;
+        pos = vec3f(dirRaw.x * zSky, zSky, eyeZ + dirRaw.z * zSky);
+        norm = normalize(-dirRaw);
+        cls = 1u;
+        uplight = 3u;
+      } else {
+        // Suppress stretched silhouette ramps when depth gradient is extreme (snap cleanly to solid fg/bg!)
+        let gradMag = length(dLdi.yz);
+        let microScale = select(1.0, 0.15, gradMag > 1.35);
+        pos = vec3f(dirRaw.x * zDepth, zDepth, eyeZ + dirRaw.z * zDepth);
+        let nRaw = normalize(vec3f(-dLdi.y, -1.0, dLdi.z));
+        norm = nRaw;
+
+        // Procedural 3D Micro-Detail Synthesis driven by photo texture & color harmonics!
+        let micro1 = iwNoise3(pos * 18.0) - 0.5;
+        let micro2 = iwNoise3(pos * 64.0 + vec3f(7.3, 2.1, 4.9)) - 0.5;
+        let reliefAmp = clamp(0.01 + detailWeight * 0.065, 0.008, 0.085) * clamp(zDepth * 0.05, 0.25, 1.4) * microScale;
+        pos += norm * (micro1 * reliefAmp + micro2 * reliefAmp * 0.35);
+
+        let grain = (micro2 * 0.12 + micro1 * 0.06) * (0.35 + detailWeight * 0.65);
+        rgb = clamp(rgb * (1.0 + grain), vec3f(0.0), vec3f(1.0));
+        norm = normalize(norm + vec3f(micro2 * 0.18, 0.0, micro1 * 0.18));
+        let isGreen = rgb.g > rgb.r * 1.08 && rgb.g > rgb.b * 1.08;
+        cls = select(select(6u, 2u, vv > 0.68), 5u, isGreen);
+        uplight = select(1u, 2u, dot(rgb, vec3f(0.3, 0.59, 0.11)) > 0.65);
+      }
+    } else {
+      // ---- 360° PALETTE-MATCHED SURROUND WORLD (strictly OUTSIDE hero photo cone — never blocks canyon rivers or valleys!) ----
+      var wx = mix(-220.0, 220.0, uu);
+      var wy = mix(-220.0, 220.0, vv);
+      let coneHalfW = max(0.0, wy) * tanX * 1.04;
+      let inPhotoCone = wy > 0.4 && wy < farM * 1.16 && abs(wx) < coneHalfW;
+      if (inPhotoCone) {
+        // Place cleanly far below the deepest gorge (clamped to box bottom) so zero surround ground ever occludes photo valleys/rivers!
+        pos = vec3f(wx, wy, origin.z - 0.5);
+        rgb = iw.groundCol.rgb * 0.5;
+        norm = vec3f(0.0, 0.0, 1.0);
+        cls = 2u;
+      } else {
+        // Keep surround terrain gently sloped downward near photo edges so distant horizons look sweeping and natural
+        let gz = surroundGroundZ(wx, wy) - 1.6;
+        if (r.z < 0.80) {
+          let micro = iwNoise3(vec3f(wx, wy, gz) * 0.28);
+          let fine = iwNoise3(vec3f(wx, wy, gz) * 3.6) - 0.5;
+          pos = vec3f(wx, wy, gz + fine * 0.16);
+          let dx = surroundGroundZ(wx + 0.5, wy) - surroundGroundZ(wx, wy);
+          let dy = surroundGroundZ(wx, wy + 0.5) - surroundGroundZ(wx, wy);
+          norm = normalize(vec3f(-dx * 2.0, -dy * 2.0, 1.0));
+          let baseCol = mix(iw.groundCol.rgb, iw.foliageCol.rgb, smoothstep(0.30, 0.72, micro));
+          let accentMix = smoothstep(0.66, 0.92, iwNoise3(vec3f(wx * 0.08, wy * 0.08, 1.3)));
+          rgb = clamp(mix(baseCol, iw.accentCol.rgb, accentMix * 0.42) * (0.90 + fine * 0.22), vec3f(0.0), vec3f(1.0));
+          cls = 2u;
+        } else {
+          let cell = floor(vec2f(wx, wy) * 0.09);
+          let ch = iwHash3(vec3f(cell, 4.7));
+          let rad = 2.0 + ch * 3.8;
+          let theta = r.x * 6.283185;
+          let phiA = acos(clamp(1.0 - 2.0 * r.y, -1.0, 1.0));
+          let sp = vec3f(sin(phiA) * cos(theta), sin(phiA) * sin(theta), abs(cos(phiA))) * rad;
+          let tx = clamp(wx + sp.x * 0.45, origin.x + 0.1, origin.x + extent.x - 0.1);
+          let ty = clamp(wy + sp.y * 0.45, origin.y + 0.1, origin.y + extent.y - 0.1);
+          let baseZ = surroundGroundZ(tx, ty) - 1.5;
+          pos = vec3f(tx, ty, baseZ + sp.z * 1.35 + 0.4);
+          norm = normalize(sp + vec3f(0.0, 0.0, 0.35));
+          let shade = 0.72 + 0.38 * clamp(norm.z, 0.0, 1.0);
+          rgb = clamp(mix(iw.foliageCol.rgb, iw.accentCol.rgb, ch * 0.35) * shade, vec3f(0.0), vec3f(1.0));
+          cls = 5u;
+        }
+      }
+    }
+
+    let rel = clamp((pos - origin) / max(extent, vec3f(1e-4)), vec3f(0.0), vec3f(1.0));
+    let qx = u32(round(rel.x * 1048575.0));
+    let qy = u32(round(rel.y * 1048575.0));
+    let qz = u32(round(rel.z * 1048575.0));
+
+    let phi = ((qx >> 10u) & 1023u) | (((qy >> 10u) & 1023u) << 10u) | (((qz >> 10u) & 1023u) << 20u) | ((uplight & 3u) << 30u);
+    let an = packAN(rgb, norm, matId, cls);
+
+    let outIdx = startInArena + i;
+    outPhi[outIdx] = phi;
+    outAN[outIdx] = an;
+    if (vp.hasPlo != 0u) {
+      let plo = (qx & 1023u) | ((qy & 1023u) << 10u) | ((qz & 1023u) << 20u);
+      outPlo[outIdx] = plo;
+    }
+  }
+}
+`;
+
+// =============================================================================
 // 2. MERGED SINGLE-BUFFER 2-LEVEL CONSERVATIVE MIN HI-Z PYRAMID (4x4 -> 16x16)
 // =============================================================================
 export const HIZ_DOWN0_WGSL = /* wgsl */ `
@@ -1217,10 +1488,11 @@ ${HIZ_TEST_FN_WGSL}
 
 fn nodeWantRefine(nd: VirtualNode, camPos: vec3f, projScale: f32, tau: f32) -> bool {
   if (nd.childCount == 0u) { return false; }
-  let center = nd.origin + nd.extent * 0.5;
-  let radius = length(nd.extent) * 0.5;
-  // Exact nested-sphere distance (no 0.65 factor -> mathematically monotone down the tree, Claude P0-1b!)
-  let dist = max(0.5, length(center - camPos) - radius);
+  // Exact point-to-AABB distance (Phase 3 P0-1 fix): mathematically monotone under nested box containment!
+  let bMin = nd.origin;
+  let bMax = nd.origin + nd.extent;
+  let dVec = max(bMin - camPos, max(camPos - bMax, vec3f(0.0)));
+  let dist = max(0.5, length(dVec));
   let pixelWorldSize = dist / max(projScale, 1.0);
   return nd.spacing > pixelWorldSize * tau;
 }
@@ -1258,19 +1530,20 @@ fn cullVirtualNodes(@builtin(global_invocation_id) gid: vec3u) {
     if (pl.x * px + pl.y * py + pl.z * pz + pl.w < 0.0) { return; }
   }
 
-  // 3. Bit-exact Flat HLOD Cut Selection without Traversal:
-  //    child's parentWantRefine evaluates the EXACT same function on nodes[nd.parentIdx]
-  //    as the parent's selfWantRefine -> mathematically impossible to crack or double-draw!
+  // 3. Bit-exact Flat HLOD Cut Selection with Full Ancestor Chain Walk (Phase 3 P0-1 fix!):
+  //    Walks all ancestors (depth <= 12) so a node draws ONLY if EVERY ancestor wants to refine AND
+  //    has PT_ALL_KIDS_BIT set -> mathematically guarantees EXACTLY ONE drawn node per root-to-leaf path!
   let camPos = u.camPosAndTime.xyz;
   let projScale = u.screenAndLod.z;
-  let level = (nd.primAndLevel >> 16u) & 255u;
   let tau = select(bitcast<f32>(vp.tauBits), bitcast<f32>(vp.tauBits) * 0.50, u.flags0.z == 0u);
 
-  let parentWantRefine = (level == 0u) || nodeWantRefine(nodes[nd.parentIdx], camPos, projScale, tau);
-  if (!parentWantRefine) { return; }
-
-  // Zero-overlap sibling-group gate (Claude P0-1a): a child draws ONLY if its parent has ALL children resident!
-  if (level > 0u && ((pageTable[nd.parentIdx] & 0x80000000u) == 0u)) { return; }
+  var anc = nd.parentIdx;
+  for (var depth = 0u; depth < 12u; depth++) {
+    if (anc == 0xffffffffu) { break; }
+    if ((pageTable[anc] & 0x80000000u) == 0u) { return; }
+    if (!nodeWantRefine(nodes[anc], camPos, projScale, tau)) { return; }
+    anc = nodes[anc].parentIdx;
+  }
 
   let ptEntry = pageTable[nodeIdx];
   let isResident = (ptEntry & 0x40000000u) != 0u;
@@ -1282,9 +1555,9 @@ fn cullVirtualNodes(@builtin(global_invocation_id) gid: vec3u) {
   // Touch slot in 16 KB LRU bitset (even if interior/occluded, keep active branch warm!)
   atomicOr(&touchBits[slotIdx >> 5u], 1u << (slotIdx & 31u));
 
-  let center = bMin + bExt * 0.5;
   let radius = length(bExt) * 0.5;
-  let dist = max(0.5, length(center - camPos) - radius);
+  let dVec = max(bMin - camPos, max(camPos - bMax, vec3f(0.0)));
+  let dist = max(0.5, length(dVec));
   let pixelWorldSize = dist / max(projScale, 1.0);
 
   let selfWantRefine = nodeWantRefine(nd, camPos, projScale, tau);
@@ -1761,7 +2034,12 @@ fn fetchBestHit(px: i32, py: i32, W: i32, H: i32, fillEnabled: bool, frameTag: u
   let pointDist = select(1e6, hit.linDepth, hit.id != 0u);
 
   var lagoonDepth = 1.0;
-  let lagoon = evalLagoon(u.camPosAndTime.xyz, rayDir, pointDist, isDaylight, u.camPosAndTime.w, &lagoonDepth);
+  let isPhotoOrExt = (u.flags0.x & 256u) != 0u;
+  let lagoon = select(
+    evalLagoon(u.camPosAndTime.xyz, rayDir, pointDist, isDaylight, u.camPosAndTime.w, &lagoonDepth),
+    vec4f(0.0),
+    isPhotoOrExt,
+  );
   if (lagoon.w > 0.5) {
     let c = lagoon.rgb;
     var o: FsOut;

@@ -65,6 +65,16 @@ interface SurveyorWasmExports extends WebAssembly.Exports {
     maxDirty: number,
     outCountsPtr: number,
   ): number;
+  pager_reserve_node(
+    nodeId: number,
+    frameNum: number,
+    outJobPtr: number,
+    outDirtyPtr: number,
+    maxDirty: number,
+    outDirtyCountPtr: number,
+  ): number;
+  pager_publish_node(nodeId: number, frameNum: number, outDirtyPairPtr: number): number;
+  pager_cancel_node(nodeId: number): number;
   pager_stats(outPtr: number): number;
 
   // laz_packer.rs
@@ -180,8 +190,21 @@ export class SurveyorWasmCore {
   private constructor(exports: SurveyorWasmExports) {
     this.ex = exports;
     this.version = exports.wasm_version();
+    if (this.version < 3) {
+      throw new Error(`Incompatible surveyor_core WASM ABI v${this.version} (expected >= 3)`);
+    }
     this.hasSimd128 = exports.wasm_has_simd128() !== 0;
-    this.pagerCountsPtr = this.ex.wasm_alloc(16);
+    this.pagerCountsPtr = this.mustAlloc(16);
+  }
+
+  /** Allocate in WASM linear memory and throw loudly on null (0) so Rust's shadow stack is never corrupted! */
+  private mustAlloc(size: number): number {
+    const bytes = Math.max(1, size | 0);
+    const ptr = this.ex.wasm_alloc(bytes);
+    if (ptr === 0) {
+      throw new Error(`WASM linear memory OOM allocating ${bytes} bytes`);
+    }
+    return ptr;
   }
 
   static async fromBytes(bytes: BufferSource): Promise<SurveyorWasmCore> {
@@ -224,22 +247,22 @@ export class SurveyorWasmCore {
     if (touchBytes > this.pagerTouchBytes) {
       if (this.pagerTouchPtr) this.ex.wasm_free(this.pagerTouchPtr, this.pagerTouchBytes);
       this.pagerTouchBytes = Math.max(touchBytes, 16384);
-      this.pagerTouchPtr = this.ex.wasm_alloc(this.pagerTouchBytes);
+      this.pagerTouchPtr = this.mustAlloc(this.pagerTouchBytes);
     }
     if (reqBytes > this.pagerReqBytes) {
       if (this.pagerReqPtr) this.ex.wasm_free(this.pagerReqPtr, this.pagerReqBytes);
       this.pagerReqBytes = Math.max(reqBytes, 8192);
-      this.pagerReqPtr = this.ex.wasm_alloc(this.pagerReqBytes);
+      this.pagerReqPtr = this.mustAlloc(this.pagerReqBytes);
     }
     if (maxJobs > this.pagerJobsCap) {
       if (this.pagerJobsPtr) this.ex.wasm_free(this.pagerJobsPtr, this.pagerJobsCap * 16);
       this.pagerJobsCap = Math.max(maxJobs, 4096);
-      this.pagerJobsPtr = this.ex.wasm_alloc(this.pagerJobsCap * 16);
+      this.pagerJobsPtr = this.mustAlloc(this.pagerJobsCap * 16);
     }
     if (maxDirty > this.pagerDirtyCap) {
       if (this.pagerDirtyPtr) this.ex.wasm_free(this.pagerDirtyPtr, this.pagerDirtyCap * 8);
       this.pagerDirtyCap = Math.max(maxDirty, 8192);
-      this.pagerDirtyPtr = this.ex.wasm_alloc(this.pagerDirtyCap * 8);
+      this.pagerDirtyPtr = this.mustAlloc(this.pagerDirtyCap * 8);
     }
   }
 
@@ -254,10 +277,10 @@ export class SurveyorWasmCore {
     childCount: Uint8Array,
     levels: Uint8Array,
   ): boolean {
-    const pPtr = this.ex.wasm_alloc(nodeCount * 4);
-    const cfPtr = this.ex.wasm_alloc(nodeCount * 4);
-    const ccPtr = this.ex.wasm_alloc(nodeCount);
-    const lvPtr = this.ex.wasm_alloc(nodeCount);
+    const pPtr = this.mustAlloc(nodeCount * 4);
+    const cfPtr = this.mustAlloc(nodeCount * 4);
+    const ccPtr = this.mustAlloc(nodeCount);
+    const lvPtr = this.mustAlloc(nodeCount);
     try {
       // Rebuild views AFTER all 4 allocs (memory.grow safety!)
       new Int32Array(this.buf(), pPtr, nodeCount).set(parents.subarray(0, nodeCount));
@@ -279,8 +302,9 @@ export class SurveyorWasmCore {
     pinL1: boolean,
     maxJobs = 8192,
   ): { jobs: Uint32Array; dirtyPairs: Uint32Array; jobCount: number; dirtyCount: number } {
-    this.ensurePagerScratch(16384, 8192, maxJobs, maxJobs * 2);
-    this.ex.pager_pin_initial(
+    this.ensurePagerScratch(16384, 8192, maxJobs, maxJobs * 4);
+    new Uint32Array(this.buf(), this.pagerCountsPtr, 4).fill(0);
+    const rc = this.ex.pager_pin_initial(
       maxInitLevel,
       pinL1 ? 1 : 0,
       this.pagerJobsPtr,
@@ -289,9 +313,12 @@ export class SurveyorWasmCore {
       this.pagerDirtyCap,
       this.pagerCountsPtr,
     );
+    if (rc !== 0 && rc !== -3) {
+      throw new Error(`WASM pager_pin_initial failed (rc=${rc})`);
+    }
     const counts = new Uint32Array(this.buf(), this.pagerCountsPtr, 2);
-    const jobCount = counts[0];
-    const dirtyCount = counts[1];
+    const jobCount = Math.min(counts[0], this.pagerJobsCap);
+    const dirtyCount = Math.min(counts[1], this.pagerDirtyCap);
     return {
       jobs: new Uint32Array(this.buf(), this.pagerJobsPtr, jobCount * 4).slice(),
       dirtyPairs: new Uint32Array(this.buf(), this.pagerDirtyPtr, dirtyCount * 2).slice(),
@@ -313,13 +340,14 @@ export class SurveyorWasmCore {
     dirtyCount: number;
     stats: { cachedPages: number; pagedInTotal: number; evictedTotal: number; freeSlots: number };
   } {
-    this.ensurePagerScratch(touchBits.byteLength, Math.max(8, reqCount * 8), Math.max(512, maxPages), Math.max(2048, maxPages * 4));
+    this.ensurePagerScratch(touchBits.byteLength, Math.max(8, reqCount * 8), Math.max(512, maxPages), Math.max(4096, maxPages * 6));
     new Uint32Array(this.buf(), this.pagerTouchPtr, touchBits.length).set(touchBits);
     this.ex.pager_touch_bitset(this.pagerTouchPtr, touchBits.length, frameNum);
 
+    new Uint32Array(this.buf(), this.pagerCountsPtr, 4).fill(0);
     if (reqCount > 0) {
       new Uint32Array(this.buf(), this.pagerReqPtr, reqCount * 2).set(reqPairs.subarray(0, reqCount * 2));
-      this.ex.pager_process_requests(
+      const rc = this.ex.pager_process_requests(
         this.pagerReqPtr,
         reqCount,
         maxPages,
@@ -330,18 +358,19 @@ export class SurveyorWasmCore {
         this.pagerDirtyCap,
         this.pagerCountsPtr,
       );
-    } else {
-      new Uint32Array(this.buf(), this.pagerCountsPtr, 2).fill(0);
+      if (rc !== 0 && rc !== -3) {
+        throw new Error(`WASM pager_process_requests failed (rc=${rc})`);
+      }
     }
 
     const counts = new Uint32Array(this.buf(), this.pagerCountsPtr, 2);
-    const jobCount = counts[0];
-    const dirtyCount = counts[1];
+    const jobCount = Math.min(counts[0], this.pagerJobsCap);
+    const dirtyCount = Math.min(counts[1], this.pagerDirtyCap);
     const jobs = new Uint32Array(this.buf(), this.pagerJobsPtr, jobCount * 4).slice();
     const dirtyPairs = new Uint32Array(this.buf(), this.pagerDirtyPtr, dirtyCount * 2).slice();
 
-    this.ex.pager_stats(this.pagerCountsPtr);
-    const st = new Uint32Array(this.buf(), this.pagerCountsPtr, 4);
+    const sRc = this.ex.pager_stats(this.pagerCountsPtr);
+    const st = sRc === 0 ? new Uint32Array(this.buf(), this.pagerCountsPtr, 4) : new Uint32Array(4);
     return {
       jobs,
       dirtyPairs,
@@ -351,17 +380,55 @@ export class SurveyorWasmCore {
     };
   }
 
+  /** Mode 1 (COPC): Reserve a non-evictable slot without publishing to GPU pageTable. */
+  pagerReserveNode(
+    nodeId: number,
+    frameNum: number,
+  ): { job: [number, number, number, number]; dirtyPairs: Uint32Array; dirtyCount: number } | null {
+    this.ensurePagerScratch(16384, 8192, 64, 512);
+    new Uint32Array(this.buf(), this.pagerCountsPtr, 4).fill(0);
+    const rc = this.ex.pager_reserve_node(
+      nodeId,
+      frameNum,
+      this.pagerJobsPtr,
+      this.pagerDirtyPtr,
+      this.pagerDirtyCap,
+      this.pagerCountsPtr,
+    );
+    if (rc !== 0) return null;
+    const j = new Uint32Array(this.buf(), this.pagerJobsPtr, 4);
+    const dCount = new Uint32Array(this.buf(), this.pagerCountsPtr, 1)[0];
+    return {
+      job: [j[0], j[1], j[2], j[3]],
+      dirtyPairs: new Uint32Array(this.buf(), this.pagerDirtyPtr, dCount * 2).slice(),
+      dirtyCount: dCount,
+    };
+  }
+
+  /** Mode 1 (COPC): Publish a filled reserved slot -> GPU pageTable entry. */
+  pagerPublishNode(nodeId: number, frameNum: number): [number, number] | null {
+    const rc = this.ex.pager_publish_node(nodeId, frameNum, this.pagerCountsPtr);
+    if (rc !== 0) return null;
+    const pair = new Uint32Array(this.buf(), this.pagerCountsPtr, 2);
+    return [pair[0], pair[1]];
+  }
+
+  /** Mode 1 (COPC): Cancel an aborted/failed reserved slot cleanly back to freeStack. */
+  pagerCancelNode(nodeId: number): boolean {
+    return this.ex.pager_cancel_node(nodeId) === 0;
+  }
+
   // ---- 2. SIMD128 Point Quantizer + Morton + Van der Corput Stratifier + LAS/COPC Parsers ----
 
   packPointsSimd(xyz: Float32Array, rgba: Uint8Array, intensity: Uint8Array): WasmPackedCloud {
     const n = Math.floor(xyz.length / 3);
-    const xyzPtr = this.ex.wasm_alloc(n * 12);
-    const rgbaPtr = this.ex.wasm_alloc(n * 4);
-    const intPtr = this.ex.wasm_alloc(n);
-    const boundsPtr = this.ex.wasm_alloc(24);
-    const phiPtr = this.ex.wasm_alloc(n * 4);
-    const ploPtr = this.ex.wasm_alloc(n * 4);
-    const anPtr = this.ex.wasm_alloc(n * 4);
+    const xyzPtr = this.mustAlloc(n * 12);
+    const rgbaPtr = this.mustAlloc(n * 4);
+    const intPtr = this.mustAlloc(n);
+    const boundsPtr = this.mustAlloc(24);
+    const phiPtr = this.mustAlloc(n * 4);
+    const ploPtr = this.mustAlloc(n * 4);
+    const anPtr = this.mustAlloc(n * 4);
     try {
       new Float32Array(this.buf(), xyzPtr, n * 3).set(xyz.subarray(0, n * 3));
       new Uint8Array(this.buf(), rgbaPtr, n * 4).set(rgba.subarray(0, n * 4));
@@ -397,13 +464,13 @@ export class SurveyorWasmCore {
     origin: Vec3;
     count: number;
   } | null {
-    const inPtr = this.ex.wasm_alloc(lasBytes.byteLength);
-    const metaPtr = this.ex.wasm_alloc(6 * 8);
+    const inPtr = this.mustAlloc(lasBytes.byteLength);
+    const metaPtr = this.mustAlloc(6 * 8);
     // Estimate max output capacity cleanly from file size
     const estMax = Math.min(maxPoints, Math.max(1024, Math.floor(lasBytes.byteLength / 20)));
-    const xyzPtr = this.ex.wasm_alloc(estMax * 12);
-    const rgbaPtr = this.ex.wasm_alloc(estMax * 4);
-    const intPtr = this.ex.wasm_alloc(estMax);
+    const xyzPtr = this.mustAlloc(estMax * 12);
+    const rgbaPtr = this.mustAlloc(estMax * 4);
+    const intPtr = this.mustAlloc(estMax);
     try {
       new Uint8Array(this.buf(), inPtr, lasBytes.byteLength).set(lasBytes);
       const count = this.ex.parse_las_to_local_f32(inPtr, lasBytes.byteLength, estMax, metaPtr, xyzPtr, rgbaPtr, intPtr);
@@ -426,8 +493,8 @@ export class SurveyorWasmCore {
   }
 
   copcParseHeaderVlr(headerAndVlrBytes: Uint8Array): CopcInfoParsed | null {
-    const inPtr = this.ex.wasm_alloc(headerAndVlrBytes.byteLength);
-    const outPtr = this.ex.wasm_alloc(16 * 8);
+    const inPtr = this.mustAlloc(headerAndVlrBytes.byteLength);
+    const outPtr = this.mustAlloc(16 * 8);
     try {
       new Uint8Array(this.buf(), inPtr, headerAndVlrBytes.byteLength).set(headerAndVlrBytes);
       const rc = this.ex.copc_parse_header_vlr(inPtr, headerAndVlrBytes.byteLength, outPtr);
@@ -454,8 +521,8 @@ export class SurveyorWasmCore {
   copcParseHierarchyPage(pageBytes: Uint8Array): CopcHierarchyEntry[] {
     const maxEntries = Math.floor(pageBytes.byteLength / 32);
     if (maxEntries === 0) return [];
-    const inPtr = this.ex.wasm_alloc(pageBytes.byteLength);
-    const outPtr = this.ex.wasm_alloc(maxEntries * 32);
+    const inPtr = this.mustAlloc(pageBytes.byteLength);
+    const outPtr = this.mustAlloc(maxEntries * 32);
     try {
       new Uint8Array(this.buf(), inPtr, pageBytes.byteLength).set(pageBytes);
       const n = this.ex.copc_parse_hierarchy_page(inPtr, pageBytes.byteLength, outPtr, maxEntries);
@@ -487,8 +554,8 @@ export class SurveyorWasmCore {
   pca3x3F64(pts: Float64Array | number[]): WasmPcaResult | null {
     const count = Math.floor(pts.length / 3);
     if (count < 3) return null;
-    const inPtr = this.ex.wasm_alloc(count * 24);
-    const outPtr = this.ex.wasm_alloc(15 * 8);
+    const inPtr = this.mustAlloc(count * 24);
+    const outPtr = this.mustAlloc(15 * 8);
     try {
       new Float64Array(this.buf(), inPtr, count * 3).set(pts);
       const rc = this.ex.pca_3x3_f64(inPtr, count, outPtr);
@@ -517,8 +584,8 @@ export class SurveyorWasmCore {
   ): WasmPlaneFitResult | null {
     const count = Math.floor(pts.length / 3);
     if (count < 3) return null;
-    const inPtr = this.ex.wasm_alloc(count * 24);
-    const outPtr = this.ex.wasm_alloc(14 * 8);
+    const inPtr = this.mustAlloc(count * 24);
+    const outPtr = this.mustAlloc(14 * 8);
     try {
       new Float64Array(this.buf(), inPtr, count * 3).set(pts);
       const rc = this.ex.fit_plane_ransac_irls_f64(inPtr, count, inlierTol, trials, seed >>> 0, outPtr);
@@ -539,7 +606,7 @@ export class SurveyorWasmCore {
   }
 
   utm10nToWgs84F64(easting: number, northing: number): [number, number] {
-    const outPtr = this.ex.wasm_alloc(16);
+    const outPtr = this.mustAlloc(16);
     try {
       this.ex.utm10n_to_wgs84_f64(easting, northing, outPtr);
       const d = new Float64Array(this.buf(), outPtr, 2);
@@ -550,7 +617,7 @@ export class SurveyorWasmCore {
   }
 
   wgs84ToUtm10nF64(latDeg: number, lonDeg: number): [number, number] {
-    const outPtr = this.ex.wasm_alloc(16);
+    const outPtr = this.mustAlloc(16);
     try {
       this.ex.wgs84_to_utm10n_f64(latDeg, lonDeg, outPtr);
       const d = new Float64Array(this.buf(), outPtr, 2);
@@ -568,10 +635,10 @@ export class SurveyorWasmCore {
   ): Uint8Array | null {
     const count = Math.floor(xyz.length / 3);
     if (count === 0) return null;
-    const pPtr = this.ex.wasm_alloc(count * 12);
-    const nPtr = this.ex.wasm_alloc(count * 12);
-    const iPtr = this.ex.wasm_alloc(count * 4);
-    const lenPtr = this.ex.wasm_alloc(8);
+    const pPtr = this.mustAlloc(count * 12);
+    const nPtr = this.mustAlloc(count * 12);
+    const iPtr = this.mustAlloc(count * 4);
+    const lenPtr = this.mustAlloc(8);
     let outPtr = 0;
     let outLen = 0;
     try {

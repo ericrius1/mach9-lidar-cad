@@ -166,7 +166,7 @@ impl OctreePager {
                 }
             }
             self.resident_child_count[p] = self.resident_child_count[p].saturating_add(1);
-            if self.resident_child_count[p] == self.child_count[p] {
+            if self.mode == 0 && self.node_to_slot[p] >= 0 && self.resident_child_count[p] == self.child_count[p] {
                 self.page_table[p] |= PT_ALL_KIDS_BIT;
                 dirty.push((p as u32, self.page_table[p]));
             }
@@ -180,11 +180,79 @@ impl OctreePager {
         [node as u32, slot as u32, arena_idx, local_slot]
     }
 
-    /// True O(1) leaf-only LRU eviction: pops from head skipping pinned, protected parent, and recent (<8 frames) pages.
+    /// Pre-count evictable leaf slots (up to `needed`) so sibling-group allocation NEVER evicts and rolls back!
+    fn count_evictable_leaves(&self, frame_num: u32, protect_node: usize, needed: usize) -> usize {
+        let mut cur = self.lru_head;
+        let mut steps = 0usize;
+        let mut found = 0usize;
+        while cur >= 0 && steps < 128 && found < needed {
+            let s = cur as usize;
+            let node_i = self.slot_to_node[s];
+            if node_i >= 0 {
+                let n = node_i as usize;
+                if n != protect_node
+                    && self.pinned_slot[s] == 0
+                    && self.node_state[n] == STATE_RESIDENT
+                    && self.resident_child_count[n] == 0
+                    && frame_num.wrapping_sub(self.last_touched[s]) >= 8
+                {
+                    found += 1;
+                }
+            }
+            cur = self.next_slot[s];
+            steps += 1;
+        }
+        found
+    }
+
+    #[inline]
+    fn evict_slot_unchecked(&mut self, s: usize, dirty: &mut Vec<(u32, u32)>) {
+        let node_i = self.slot_to_node[s];
+        if node_i < 0 {
+            return;
+        }
+        let n = node_i as usize;
+        if self.lru_in_list(s) {
+            self.lru_remove(s);
+        }
+        self.slot_to_node[s] = -1;
+        self.node_to_slot[n] = -1;
+        self.node_state[n] = STATE_ABSENT;
+        self.page_table[n] = 0;
+        dirty.push((n as u32, 0));
+
+        let parent = self.parents[n];
+        if parent >= 0 {
+            let p = parent as usize;
+            if self.resident_child_count[p] > 0 {
+                self.resident_child_count[p] -= 1;
+            }
+            if (self.page_table[p] & PT_ALL_KIDS_BIT) != 0 {
+                self.page_table[p] &= !PT_ALL_KIDS_BIT;
+                dirty.push((p as u32, self.page_table[p]));
+            }
+            if self.resident_child_count[p] == 0 {
+                let p_slot = self.node_to_slot[p];
+                if p_slot >= 0
+                    && self.pinned_slot[p_slot as usize] == 0
+                    && self.node_state[p] == STATE_RESIDENT
+                    && !self.lru_in_list(p_slot as usize)
+                {
+                    self.lru_push_tail(p_slot as usize);
+                }
+            }
+        }
+
+        self.cached_pages = self.cached_pages.saturating_sub(1);
+        self.evicted_total += 1;
+    }
+
+    /// True O(1) leaf-only LRU eviction; in Mode 0 evicts the victim's entire leaf sibling group atomically
+    /// (returning surplus slots to `free_stack`) so zero orphan siblings remain under pressure!
     fn evict_one_leaf(&mut self, frame_num: u32, protect_node: usize, dirty: &mut Vec<(u32, u32)>) -> Option<usize> {
         let mut cur = self.lru_head;
         let mut steps = 0usize;
-        while cur >= 0 && steps < 64 {
+        while cur >= 0 && steps < 128 {
             let s = cur as usize;
             let next = self.next_slot[s];
             let node_i = self.slot_to_node[s];
@@ -192,37 +260,48 @@ impl OctreePager {
                 let n = node_i as usize;
                 if n != protect_node
                     && self.pinned_slot[s] == 0
+                    && self.node_state[n] == STATE_RESIDENT
                     && self.resident_child_count[n] == 0
                     && frame_num.wrapping_sub(self.last_touched[s]) >= 8
                 {
-                    self.lru_remove(s);
-                    self.slot_to_node[s] = -1;
-                    self.node_to_slot[n] = -1;
-                    self.node_state[n] = STATE_ABSENT;
-                    self.page_table[n] = 0;
-                    dirty.push((n as u32, 0));
-
                     let parent = self.parents[n];
-                    if parent >= 0 {
+                    self.evict_slot_unchecked(s, dirty);
+
+                    // Atomic Mode 0 sibling-group cleanup: if all remaining siblings of `parent` are also unpinned leaves,
+                    // evict the whole sibling group cleanly so parent returns to the active cut with zero orphan slots!
+                    if self.mode == 0 && parent >= 0 {
                         let p = parent as usize;
-                        if self.resident_child_count[p] > 0 {
-                            self.resident_child_count[p] -= 1;
+                        let first = self.child_first[p] as usize;
+                        let cnt = (self.child_count[p] as usize).min(8);
+                        let mut all_evictable = true;
+                        for k in 0..cnt {
+                            let cid = first + k;
+                            if cid >= self.node_count { continue; }
+                            let cs = self.node_to_slot[cid];
+                            if cs >= 0 {
+                                if cid == protect_node
+                                    || self.pinned_slot[cs as usize] != 0
+                                    || self.node_state[cid] != STATE_RESIDENT
+                                    || self.resident_child_count[cid] != 0
+                                {
+                                    all_evictable = false;
+                                    break;
+                                }
+                            }
                         }
-                        self.page_table[p] &= !PT_ALL_KIDS_BIT;
-                        dirty.push((p as u32, self.page_table[p]));
-                        if self.resident_child_count[p] == 0 {
-                            let p_slot = self.node_to_slot[p];
-                            if p_slot >= 0
-                                && self.pinned_slot[p_slot as usize] == 0
-                                && !self.lru_in_list(p_slot as usize)
-                            {
-                                self.lru_push_tail(p_slot as usize);
+                        if all_evictable {
+                            for k in 0..cnt {
+                                let cid = first + k;
+                                if cid >= self.node_count { continue; }
+                                let cs = self.node_to_slot[cid];
+                                if cs >= 0 {
+                                    self.evict_slot_unchecked(cs as usize, dirty);
+                                    self.free_stack.push(cs as u32);
+                                }
                             }
                         }
                     }
 
-                    self.cached_pages = self.cached_pages.saturating_sub(1);
-                    self.evicted_total += 1;
                     return Some(s);
                 }
             }
@@ -230,6 +309,63 @@ impl OctreePager {
             steps += 1;
         }
         None
+    }
+
+    /// Mode 1 (COPC async HTTP Range): reserve a non-evictable slot (`STATE_RESERVED`) without publishing to pageTable!
+    fn reserve_node(&mut self, node: usize, frame_num: u32, dirty: &mut Vec<(u32, u32)>) -> Option<[u32; 4]> {
+        if node >= self.node_count || self.node_state[node] != STATE_ABSENT {
+            return None;
+        }
+        let slot = self
+            .free_stack
+            .pop()
+            .map(|s| s as usize)
+            .or_else(|| self.evict_one_leaf(frame_num, usize::MAX, dirty))?;
+        self.slot_to_node[slot] = node as i32;
+        self.node_to_slot[node] = slot as i32;
+        self.node_state[node] = STATE_RESERVED;
+        self.pinned_slot[slot] = 0;
+        self.last_touched[slot] = frame_num;
+        // Intentionally NOT inserted into LRU and NOT set in page_table until `publish_node`!
+        let arena_idx = (slot as u32) / ARENA_SLOTS;
+        let local_slot = (slot as u32) - arena_idx * ARENA_SLOTS;
+        Some([node as u32, slot as u32, arena_idx, local_slot])
+    }
+
+    /// Mode 1 (COPC): publish a filled `STATE_RESERVED` slot to `STATE_RESIDENT` and return `[node, pageTableVal]`.
+    fn publish_node(&mut self, node: usize, frame_num: u32) -> Option<(u32, u32)> {
+        if node >= self.node_count || self.node_state[node] != STATE_RESERVED {
+            return None;
+        }
+        let slot_i = self.node_to_slot[node];
+        if slot_i < 0 {
+            return None;
+        }
+        let slot = slot_i as usize;
+        self.node_state[node] = STATE_RESIDENT;
+        self.last_touched[slot] = frame_num;
+        let pt_val = PT_RESIDENT_BIT | ((slot as u32) & PT_SLOT_MASK);
+        self.page_table[node] = pt_val;
+        self.lru_push_tail(slot);
+        self.cached_pages += 1;
+        self.paged_in_total += 1;
+        Some((node as u32, pt_val))
+    }
+
+    /// Mode 1 (COPC): cancel an in-flight `STATE_RESERVED` slot (e.g. aborted fetch) and return slot to `free_stack`.
+    fn cancel_node(&mut self, node: usize) -> bool {
+        if node >= self.node_count || self.node_state[node] != STATE_RESERVED {
+            return false;
+        }
+        let slot_i = self.node_to_slot[node];
+        self.node_state[node] = STATE_ABSENT;
+        self.node_to_slot[node] = -1;
+        if slot_i >= 0 {
+            let slot = slot_i as usize;
+            self.slot_to_node[slot] = -1;
+            self.free_stack.push(slot as u32);
+        }
+        true
     }
 
     fn touch_bitset(&mut self, words: &[u32], frame_num: u32) {
@@ -311,6 +447,14 @@ impl OctreePager {
                 }
                 if m_len == 0 || jobs_out.len() + m_len > max_pages {
                     continue;
+                }
+                // Pre-verify enough free + evictable slots exist BEFORE evicting anything (zero partial rollback!)
+                let free_avail = self.free_stack.len();
+                if free_avail < m_len {
+                    let need_evict = m_len - free_avail;
+                    if self.count_evictable_leaves(frame_num, p, need_evict) < need_evict {
+                        break;
+                    }
                 }
                 let mut r_len = 0usize;
                 for _ in 0..m_len {
@@ -464,7 +608,11 @@ pub extern "C" fn pager_pin_initial(
             c_slice[0] = j_n as u32;
             c_slice[1] = d_n as u32;
         }
-        0
+        if dirty.len() > max_dirty || jobs.len() > max_jobs {
+            -3
+        } else {
+            0
+        }
     })
 }
 
@@ -521,7 +669,77 @@ pub extern "C" fn pager_process_requests(
             c_slice[0] = j_n as u32;
             c_slice[1] = d_n as u32;
         }
+        if dirty.len() > max_dirty || jobs.len() > max_jobs {
+            -3
+        } else {
+            0
+        }
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn pager_reserve_node(
+    node_id: usize,
+    frame_num: u32,
+    out_job_ptr: *mut u32,
+    out_dirty_ptr: *mut u32,
+    max_dirty: usize,
+    out_dirty_count_ptr: *mut u32,
+) -> i32 {
+    if out_job_ptr.is_null() || out_dirty_ptr.is_null() || out_dirty_count_ptr.is_null() {
+        return -1;
+    }
+    PAGER.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let Some(pager) = borrow.as_mut() else { return -2 };
+        let mut dirty: Vec<(u32, u32)> = Vec::new();
+        let Some(job) = pager.reserve_node(node_id, frame_num, &mut dirty) else {
+            return -4;
+        };
+        unsafe {
+            std::slice::from_raw_parts_mut(out_job_ptr, 4).copy_from_slice(&job);
+            let d_n = dirty.len().min(max_dirty);
+            let d_slice = std::slice::from_raw_parts_mut(out_dirty_ptr, d_n * 2);
+            for (i, &(idx, val)) in dirty.iter().take(d_n).enumerate() {
+                d_slice[i * 2] = idx;
+                d_slice[i * 2 + 1] = val;
+            }
+            *out_dirty_count_ptr = d_n as u32;
+        }
         0
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn pager_publish_node(
+    node_id: usize,
+    frame_num: u32,
+    out_dirty_pair_ptr: *mut u32,
+) -> i32 {
+    if out_dirty_pair_ptr.is_null() {
+        return -1;
+    }
+    PAGER.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let Some(pager) = borrow.as_mut() else { return -2 };
+        let Some((idx, val)) = pager.publish_node(node_id, frame_num) else {
+            return -4;
+        };
+        unsafe {
+            let s = std::slice::from_raw_parts_mut(out_dirty_pair_ptr, 2);
+            s[0] = idx;
+            s[1] = val;
+        }
+        0
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn pager_cancel_node(node_id: usize) -> i32 {
+    PAGER.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let Some(pager) = borrow.as_mut() else { return -2 };
+        if pager.cancel_node(node_id) { 0 } else { -4 }
     })
 }
 

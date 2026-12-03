@@ -7,6 +7,8 @@ import {
 import { localToUtm } from '../engine/math';
 import { HARDWARE_PROFILES, PROFILE_ORDER, type HardwareProfileId } from '../engine/profiles';
 import { ASPRS_CLASS_LABELS, type ColorMode } from '../engine/rendererTypes';
+import { IMAGE_WORLD_PRESETS } from '../engine/imageWorld';
+import type { MovementMode } from '../engine/firstPersonControls';
 
 export interface MountWorkbenchOptions {
   container: HTMLElement;
@@ -54,11 +56,29 @@ export function mountLidarWorkbench(opts: MountWorkbenchOptions): LidarCadWorkbe
             const p = HARDWARE_PROFILES[id];
             return `<button type="button" class="wb-pill" data-profile="${id}" title="${p.deviceTag}: ${p.description}">${p.shortLabel}</button>`;
           }).join('')}
+          <div class="wb-export-menu">
+            <button type="button" class="wb-pill wb-pill-photo" data-action="toggle-photo" title="Turn any photo into an explorable 5.00B-point 3D world with Earth First-Person Walk & Fly">Photo 5.0B ▾</button>
+            <div class="wb-dropdown" data-photo-dropdown hidden>
+              ${IMAGE_WORLD_PRESETS.map((w) => `
+                <button type="button" data-photo-world="${w.id}">${w.title}</button>
+              `).join('')}
+              <hr />
+              <label class="wb-file-item">
+                Upload Any Photo → 5.0B (WebGPU)
+                <input type="file" accept="image/*" data-photo-input="browser-webgpu" hidden />
+              </label>
+              <label class="wb-file-item">
+                Upload Photo → Cloud MoGe-2 (HF)
+                <input type="file" accept="image/*" data-photo-input="cloud-moge2" hidden />
+              </label>
+            </div>
+          </div>
         </div>
 
         <div class="wb-bar-group wb-mode-group">
           <button type="button" class="wb-pill active" data-style="points" title="Pure WebGPU Schütz HPG 2022 Compute Point Cloud + Eye-Dome Lighting (Key: G)">LiDAR + EDL</button>
           <button type="button" class="wb-pill" data-style="surfels" title="Order-Independent 2D Gaussian Surfels (EWA Splatting from same GPU point store, Key: G)">2D Surfels</button>
+          <button type="button" class="wb-pill" data-action="cycle-move" title="Switch Camera Mode: CAD Orbit <-> Earth First-Person Walk <-> Fly (Keys: Tab / F)">Orbit</button>
           <select class="wb-select" data-color-mode aria-label="Visualization & Atmosphere">
             <option value="solarpunk">Solarpunk Show</option>
             <option value="rgb">Daylight RGB</option>
@@ -194,6 +214,11 @@ export function mountLidarWorkbench(opts: MountWorkbenchOptions): LidarCadWorkbe
   });
   const exportToggle = container.querySelector<HTMLButtonElement>('[data-action="toggle-export"]')!;
   const exportDropdown = container.querySelector<HTMLDivElement>('[data-export-dropdown]')!;
+  const photoToggle = container.querySelector<HTMLButtonElement>('[data-action="toggle-photo"]')!;
+  const photoDropdown = container.querySelector<HTMLDivElement>('[data-photo-dropdown]')!;
+  const photoWorldBtns = Array.from(container.querySelectorAll<HTMLButtonElement>('[data-photo-world]'));
+  const photoInputs = Array.from(container.querySelectorAll<HTMLInputElement>('[data-photo-input]'));
+  const moveCycleBtn = container.querySelector<HTMLButtonElement>('[data-action="cycle-move"]')!;
   const fileInput = container.querySelector<HTMLInputElement>('[data-file-input]')!;
 
   const loadingPill = container.querySelector<HTMLDivElement>('[data-loading-pill]')!;
@@ -246,10 +271,38 @@ export function mountLidarWorkbench(opts: MountWorkbenchOptions): LidarCadWorkbe
 
   exportToggle.addEventListener('click', (e) => {
     e.stopPropagation();
+    photoDropdown.hidden = true;
     exportDropdown.hidden = !exportDropdown.hidden;
+  });
+  photoToggle.addEventListener('click', (e) => {
+    e.stopPropagation();
+    exportDropdown.hidden = true;
+    photoDropdown.hidden = !photoDropdown.hidden;
   });
   document.addEventListener('click', () => {
     exportDropdown.hidden = true;
+    photoDropdown.hidden = true;
+  });
+
+  for (const btn of photoWorldBtns) {
+    btn.addEventListener('click', () => {
+      photoDropdown.hidden = true;
+      const wid = btn.dataset.photoWorld;
+      if (wid) void wb.loadImageWorldPreset(wid);
+    });
+  }
+  for (const inp of photoInputs) {
+    inp.addEventListener('change', () => {
+      const file = inp.files?.[0];
+      const backend = (inp.dataset.photoInput as 'browser-webgpu' | 'cloud-moge2') ?? 'auto';
+      if (file) void wb.uploadPhotoToWorld(file, backend);
+      inp.value = '';
+      photoDropdown.hidden = true;
+    });
+  }
+  moveCycleBtn.addEventListener('click', () => {
+    const next: Record<MovementMode, MovementMode> = { orbit: 'walk', walk: 'fly', fly: 'orbit' };
+    wb.setMovementMode(next[wb.fp.mode]);
   });
 
   container.querySelector('[data-action="export-dxf"]')?.addEventListener('click', () => {
@@ -346,8 +399,13 @@ export function mountLidarWorkbench(opts: MountWorkbenchOptions): LidarCadWorkbe
     const t = snap.telemetry;
 
     for (const btn of profileBtns) {
-      btn.classList.toggle('active', btn.dataset.profile === t.profileId);
+      btn.classList.toggle('active', !snap.activeImageWorldId && btn.dataset.profile === t.profileId);
     }
+    photoToggle.classList.toggle('active', Boolean(snap.activeImageWorldId));
+    photoToggle.textContent = snap.activeImageWorldId ? `Photo: ${snap.activeImageWorldTitle?.split(' ')[0] ?? '5.0B'} ▾` : 'Photo 5.0B ▾';
+    moveCycleBtn.classList.toggle('active', snap.movementMode !== 'orbit');
+    moveCycleBtn.textContent =
+      snap.movementMode === 'walk' ? 'FP Walk' : snap.movementMode === 'fly' ? 'FP Fly' : 'Orbit';
     for (const btn of styleBtns) {
       btn.classList.toggle('active', btn.dataset.style === snap.config.renderStyle);
     }

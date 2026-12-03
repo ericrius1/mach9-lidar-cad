@@ -28,6 +28,7 @@ import {
 } from './sceneSpec';
 
 export const VIRTUAL_NODE_STRIDE_U32 = 16; // 64 bytes per VirtualNode on GPU (16-byte aligned, zero denormals!)
+export const VIRTUAL_PAGE_SIZE = BATCH_SIZE; // 8,192 points per virtual octree page
 export const ARENA_SLOTS = 16384;          // 16,384 slots/arena = 134,217,728 pts/arena (512 MiB per 4B stream, < 65,535 dispatch limit!)
 
 export const PT_RESIDENT_BIT = 0x40000000;
@@ -482,9 +483,10 @@ export function computePrimUvBounds(
         if (y < minY) minY = y; if (y > maxY) maxY = y;
       }
     }
+    // P1-1 fix: use computed child bounds + small pad instead of unioning with whole primitive box!
     return {
-      min: [Math.min(p.min[0], minX - pad), Math.min(p.min[1], minY - pad), Math.min(p.min[2], z0 - pad)],
-      max: [Math.max(p.max[0], maxX + pad), Math.max(p.max[1], maxY + pad), Math.max(p.max[2], z1 + pad)],
+      min: [minX - pad, minY - pad, z0 - pad],
+      max: [maxX + pad, maxY + pad, z1 + pad],
     };
   }
 
@@ -862,8 +864,8 @@ export class VirtualPageCache {
   cachedPages = 0;
   pagedInTotal = 0;
   evictedTotal = 0;
-  readonly usingWasm: boolean;
-  private readonly wasm: SurveyorWasmCore | null;
+  usingWasm: boolean;
+  private wasm: SurveyorWasmCore | null;
 
   // Reusable scratch buffers for zero-GC request sorting
   private seenStamp: Uint32Array;
@@ -941,11 +943,20 @@ export class VirtualPageCache {
     this.slotHeadersU32[o + 11] = nodeIdx;
   }
 
-  /** True iff `slot` is on the active resident leaf cut (no all-children-resident override, Claude P0-4) */
+  /**
+   * True iff `slot` is on the active resident leaf cut (P1-2 fix: walks full ancestor chain so
+   * grandparent eviction can never double-count parent + grandchild in RANSAC / PCA / CAD queries!).
+   */
   isOnActiveCut(slot: number): boolean {
     const node = this.slotToNode[slot];
     if (node < 0) return false;
-    return (this.pageTableU32[node] & PT_ALL_KIDS_BIT) === 0;
+    if ((this.pageTableU32[node] & PT_ALL_KIDS_BIT) !== 0) return false;
+    let anc = this.tree.nodeParent[node];
+    while (anc >= 0) {
+      if ((this.pageTableU32[anc] & PT_ALL_KIDS_BIT) === 0) return false;
+      anc = this.tree.nodeParent[anc];
+    }
+    return true;
   }
 
   private lruInList(slot: number): boolean {
@@ -1055,6 +1066,44 @@ export class VirtualPageCache {
     return { jobs, dirtyNodes };
   }
 
+  /** Rebuild JS LRU fallback state from `pageTableU32` if Rust WASM ever traps (P1-3 resilience!). */
+  private disableWasmAndRecover(err: unknown): void {
+    console.warn('[VirtualPageCache] Rust WASM pager faulted — recovering seamlessly to JS O(1) LRU:', err);
+    this.wasm = null;
+    this.usingWasm = false;
+    this.lruHead = -1;
+    this.lruTail = -1;
+    this.prevSlot.fill(-1);
+    this.nextSlot.fill(-1);
+    this.residentChildCount.fill(0);
+    this.freeTop = 0;
+    const used = new Uint8Array(this.maxSlots);
+    for (let n = 0; n < this.tree.nodeCount; n++) {
+      const pt = this.pageTableU32[n];
+      if ((pt & PT_RESIDENT_BIT) !== 0) {
+        const s = pt & PT_SLOT_MASK;
+        if (s < this.maxSlots) {
+          used[s] = 1;
+          this.slotToNode[s] = n;
+          this.nodeToSlot[n] = s;
+          this.pinnedSlot[s] = this.tree.nodeLevel[n] === 0 ? 1 : 0;
+          const p = this.tree.nodeParent[n];
+          if (p >= 0) this.residentChildCount[p]++;
+        }
+      }
+    }
+    for (let s = this.maxSlots - 1; s >= 0; s--) {
+      if (!used[s]) {
+        this.freeStack[this.freeTop++] = s;
+      } else {
+        const n = this.slotToNode[s];
+        if (n >= 0 && !this.pinnedSlot[s] && this.residentChildCount[n] === 0) {
+          this.lruPushTail(s);
+        }
+      }
+    }
+  }
+
   /** Single-call per-frame LRU tick: routes directly through Rust WASM `octree_pager.rs` when active! */
   tickFromGpu(
     touchBits: Uint32Array,
@@ -1064,11 +1113,15 @@ export class VirtualPageCache {
     frameNum: number,
   ): { jobs: VirtualPageFillJob[]; dirtyNodes: number[] } {
     if (this.wasm) {
-      const res = this.wasm.pagerTick(touchBits, reqRaw, reqCount, maxPages, frameNum);
-      this.cachedPages = res.stats.cachedPages;
-      this.pagedInTotal = res.stats.pagedInTotal;
-      this.evictedTotal = res.stats.evictedTotal;
-      return this.applyWasmOutputs(res.jobs, res.jobCount, res.dirtyPairs, res.dirtyCount);
+      try {
+        const res = this.wasm.pagerTick(touchBits, reqRaw, reqCount, maxPages, frameNum);
+        this.cachedPages = res.stats.cachedPages;
+        this.pagedInTotal = res.stats.pagedInTotal;
+        this.evictedTotal = res.stats.evictedTotal;
+        return this.applyWasmOutputs(res.jobs, res.jobCount, res.dirtyPairs, res.dirtyCount);
+      } catch (err) {
+        this.disableWasmAndRecover(err);
+      }
     }
     this.touchFromBitset(touchBits, frameNum);
     return this.processRequests(reqRaw, reqCount, maxPages, frameNum);
@@ -1095,15 +1148,16 @@ export class VirtualPageCache {
     }
   }
 
-  /** True O(1) leaf-only LRU eviction (only evictable leaves sit in the LRU list — Claude P1-2!) */
-  private evictColdLeafSlot(frameNum: number, dirtyNodes: number[]): number {
+  /** True O(1) leaf-only LRU eviction (protects parent being refined + skips recent <8 frames) */
+  private evictColdLeafSlot(frameNum: number, dirtyNodes: number[], protectNode = -1): number {
     let cur = this.lruHead;
     let steps = 0;
-    while (cur >= 0 && steps < 64) {
+    while (cur >= 0 && steps < 128) {
       const next = this.nextSlot[cur];
       const node = this.slotToNode[cur];
       if (
         node >= 0 &&
+        node !== protectNode &&
         this.pinnedSlot[cur] === 0 &&
         this.residentChildCount[node] === 0 &&
         frameNum - this.lastTouchedFrame[cur] >= 8
@@ -1192,7 +1246,7 @@ export class VirtualPageCache {
       for (let m = 0; m < missing.length; m++) {
         let s = -1;
         if (this.freeTop > 0) s = this.freeStack[--this.freeTop];
-        else s = this.evictColdLeafSlot(frameNum, dirtyNodes);
+        else s = this.evictColdLeafSlot(frameNum, dirtyNodes, parent);
         if (s < 0) break;
         slots.push(s);
       }
