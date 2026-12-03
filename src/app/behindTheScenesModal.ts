@@ -5,14 +5,16 @@ export type BehindTheScenesTabId =
   | 'frustum-lod'
   | 'surfels-scene'
   | 'cad-precision'
+  | 'billion-wasm'
   | 'papers';
 
 const TABS: Array<{ id: BehindTheScenesTabId; label: string }> = [
-  { id: 'architecture', label: '1. Pure WebGPU & 500M Pipeline' },
-  { id: 'frustum-lod', label: '2. Frustum Culling, Morton & R3 LOD' },
-  { id: 'surfels-scene', label: '3. 2D Gaussian Surfels, Oct-Normals & EDL' },
-  { id: 'cad-precision', label: '4. Float64 RTC, GPU Queries & CAD Math' },
-  { id: 'papers', label: '5. Literature & Code Map' },
+  { id: 'architecture', label: '1. Pure WebGPU & 12B/8B SoA' },
+  { id: 'frustum-lod', label: '2. Subgroups, 2-Phase Hi-Z & LOD' },
+  { id: 'surfels-scene', label: '3. 2D Surfels, Oct-Normals & EDL' },
+  { id: 'cad-precision', label: '4. Float64 RTC & GPU CAD Math' },
+  { id: 'billion-wasm', label: '5. 5.0B Octree, Rust WASM, COPC & Photo Worlds' },
+  { id: 'papers', label: '6. Literature & Code Map' },
 ];
 
 export class BehindTheScenesModal {
@@ -34,7 +36,7 @@ export class BehindTheScenesModal {
         <header class="bts-header">
           <div>
             <div class="bts-kicker">BEHIND THE SCENES · STAFF-LEVEL TECHNICAL MONOGRAPH</div>
-            <h2>Surveyor Engine: Pure WebGPU 500M-Point Compute &amp; 2D Gaussian Surfel Architecture</h2>
+            <h2>Surveyor Engine: Pure WebGPU 5.0B Virtual Octree, Rust WASM SIMD128, COPC LAZ v1.4 &amp; Photo Worlds</h2>
           </div>
           <button type="button" class="bts-close" data-bts-close aria-label="Close modal">✕</button>
         </header>
@@ -640,10 +642,75 @@ fn decodeOctNormal16(packed: u32) -> vec3f {
       `;
     }
 
-    // Tab 5: Annotated Computer Graphics & Geospatial Bibliography (14 Primary Papers)
+    if (tab === 'billion-wasm') {
+      return /* html */ `
+        <div class="bts-section">
+          <h3>5.1 Scaling Beyond Single-GPU VRAM: 2.0B Resident Titan &amp; 5.0B Virtual HLOD Octree</h3>
+          <p>
+            Beyond the 500M-point resident tier (<strong>1.15 ms GPU</strong> after 12 B/pt packing, hardware <code>enable subgroups;</code> warp coalescing,
+            <code>wgWon</code> workgroup culling, <code>frameTag</code> zero-clear G-buffer, and 2-phase conservative Hi-Z), Surveyor Engine scales to
+            <strong>2.00 Billion Resident Points (14.91 GiB across 15 shards @ 8 B/pt — 3.78 ms GPU)</strong> and
+            <strong>5.00 Billion Canonical Points (610,351 sparse HLOD octree nodes — 0.25–0.56 ms GPU)</strong> streamed on demand through a fixed-size
+            <strong>O(1) GPU LRU VRAM Page Cache</strong> (scaling from 131,072 slots = 1.07B cached points on RTX 5090 down to 2,048 slots on phones).
+          </p>
+
+          <table class="bts-table">
+            <thead>
+              <tr><th>Tier / Workload</th><th>Canonical / Stored</th><th>VRAM / Transfer</th><th>Boot / Gen</th><th>Drawn / Throughput</th><th>RTX 5090 GPU (1440×900)</th></tr>
+            </thead>
+            <tbody>
+              <tr><td><strong>Lite</strong> (Mobile/iGPU)</td><td>10.0M resident</td><td>114.5 MB · 12 B/pt</td><td>10.7 ms</td><td>LOD + Subgroups</td><td><strong>0.171 ms</strong></td></tr>
+              <tr><td><strong>Air M5</strong> (Balanced)</td><td>50.0M resident</td><td>572.5 MB · 12 B/pt</td><td>25.1 ms</td><td>LOD + Subgroups</td><td><strong>0.376 ms</strong></td></tr>
+              <tr><td><strong>M3 Max</strong> (High)</td><td>150.0M resident</td><td>1.68 GiB · 12 B/pt</td><td>78.5 ms</td><td>LOD + Subgroups</td><td><strong>1.192 ms</strong></td></tr>
+              <tr><td><strong>PC Ultra 500M</strong></td><td>500.0M resident</td><td>5.59 GiB · 12 B/pt</td><td>252 ms</td><td>LOD + 2-Phase Hi-Z</td><td><strong>1.147 ms</strong> (3.47× vs v3)</td></tr>
+              <tr><td><strong>PC Ultra Brute</strong></td><td>500.0M resident</td><td>5.59 GiB · 12 B/pt</td><td>—</td><td>420.3M pts drawn</td><td><strong>10.08 ms</strong> (41.7B pts/s)</td></tr>
+              <tr><td><strong>PC Titan 2.0B</strong></td><td>2.00B resident</td><td>14.91 GiB · 8 B/pt</td><td>455 ms</td><td>118.5M pts (LOD)</td><td><strong>3.775 ms</strong></td></tr>
+              <tr><td><strong>Virtual 5.0B Octree</strong></td><td><strong>5.00B canonical</strong> (610K nodes)</td><td>O(1) GPU LRU Cache</td><td>389 ms</td><td>4.8M–21.9M drawn</td><td><strong>0.25–0.56 ms</strong></td></tr>
+              <tr><td><strong>Photo World 5.0B</strong></td><td><strong>5.00B canonical</strong> (LDI + 360°)</td><td>~780 KB photo+depth</td><td>211–224 ms</td><td>46M–79M (+2,730 pg/s)</td><td><strong>1.12–2.01 ms</strong></td></tr>
+              <tr><td><strong>COPC 1.0 HTTP Range</strong></td><td>98.3K LAZ v1.4 (21 nodes)</td><td>784 KB (23× HTTP 206)</td><td>31.8 ms decode</td><td>3.09M LAZ pts/s</td><td><strong>0.242 ms</strong></td></tr>
+            </tbody>
+          </table>
+
+          <h4>5.2 Flat Non-Traversal HLOD Cut with Exact Ancestor-Chain Monotonicity</h4>
+          <p>
+            Instead of sequential tree traversal, <code>CULL_VIRTUAL_WGSL</code> evaluates all 610,351 nodes in one flat parallel pass (<strong>0.030 ms</strong>):
+          </p>
+          <ul>
+            <li><strong>Monotone Point-to-AABB Distance:</strong> Bottom-up AABB nesting guarantees <code>childBox ⊆ parentBox</code>, and evaluating exact point-to-AABB distance <code>length(max(bMin - cam, max(cam - bMax, 0)))</code> makes <code>nodeWantRefine()</code> strictly monotone down every root-to-leaf path.</li>
+            <li><strong>Full Ancestor-Chain Gate + Atomic Sibling-Group Eviction:</strong> A resident node draws if and only if every ancestor up to L0 both wants to refine and holds <code>PT_ALL_KIDS_BIT</code>, while the Rust WASM O(1) leaf-only LRU evicts entire sibling groups atomically with an 8-frame anti-thrash grace window — proving mathematically zero cracks and zero grandparent double-draw overlap.</li>
+            <li><strong>Reserve → Fill → Publish:</strong> New pages materialize via GPU compute (or async HTTP Range LAZ fetches in Mode 1 COPC) <em>before</em> their page-table bits flip to resident.</li>
+          </ul>
+
+          <h4>5.3 Pure Rust WebAssembly (<code>wasm32 + simd128</code>) Engine Core (221 KB / ~78 KB gzip)</h4>
+          <p>
+            Compiled directly with <code>rustc</code> (zero <code>wasm-bindgen</code> glue bloat, dual <code>simd128</code> + scalar binaries auto-selected via <code>WebAssembly.validate</code>):
+          </p>
+          <div class="bts-grid-2">
+            <div class="bts-card">
+              <h4>1. O(1) Octree Pager (<code>octree_pager.rs</code>)</h4>
+              <p>Bit-scans the GPU 16 KB touch bitset, maintains the intrusive leaf-only doubly-linked LRU list, handles atomic Mode 0 HLOD sibling groups + Mode 1 non-evictable <code>STATE_RESERVED</code> async COPC slots, and returns dirty page-table deltas.</p>
+            </div>
+            <div class="bts-card">
+              <h4>2. SIMD128 Packer &amp; LAZ v1.4 (<code>laz_packer.rs</code>)</h4>
+              <p>4-wide <code>u32x4</code>/<code>f32x4</code> 30-bit Morton encoding + global bit-reversed Van der Corput Prefix-LOD stratification (<strong>16.1–21.5M pts/s</strong>), plus pure-Rust <code>laz</code> v1.4 LayeredChunked COPC decompression (<strong>2.90–3.09M pts/s</strong>) over HTTP <code>206 Partial Content</code> Range requests.</p>
+            </div>
+            <div class="bts-card">
+              <h4>3. Deterministic Float64 CAD &amp; Geodesy (<code>cad_f64.rs</code>)</h4>
+              <p>Strict IEEE-754 <code>f64</code> (no relaxed-SIMD): two-pass mean-centered 3×3 Jacobi PCA, seeded <code>xoshiro128++</code> 160-trial MSAC/RANSAC + 6-iteration Huber IRLS (<strong>2.82–3.10× faster than JS</strong>, 2.3 mm RMS on 5B roadway), Karney/Krüger 6th-order GRS80 TM (<code>&lt;0.5 mm</code> round-trip), and binary 3DGS <code>.PLY</code> serialization.</p>
+            </div>
+            <div class="bts-card">
+              <h4>4. 5.0B Image-to-World &amp; Earth FP Walk/Fly</h4>
+              <p>Turns ANY single photograph into a 5.00B-point walkable world using <strong>Depth Anything V2 Small (Apache-2.0)</strong> on Browser WebGPU or <strong>MoGe-2 (MIT)</strong> via Railway SHA-256 cached API + Hugging Face ZeroGPU — synthesizing a Layered Depth Image (LDI) disocclusion layer, 3D surface micro-relief, 360° palette-matched surround terrain, bilinear walkable heightfield, and Earth-style Pointer Lock + WASD Walk/Jump/Fly controls.</p>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    // Tab 6: Annotated Computer Graphics & Geospatial Bibliography (14 Primary Papers)
     return /* html */ `
       <div class="bts-section">
-        <h3>5. Primary Computer Graphics, Point-Cloud &amp; Geospatial Literature</h3>
+        <h3>6. Primary Computer Graphics, Point-Cloud &amp; Geospatial Literature</h3>
         <p>
           Every shader pass, quantization bitfield, culling test, and CAD solver in Surveyor Engine maps directly to peer-reviewed literature.
           Click any card to open the primary publication:

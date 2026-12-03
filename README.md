@@ -1,4 +1,4 @@
-# Surveyor Engine — Pure WebGPU 500M-Point LiDAR & 2D Gaussian Surfel CAD Workbench
+# Surveyor Engine — Pure WebGPU 5.0B Virtual Octree, Rust WASM SIMD128, HTTP Range COPC LAZ v1.4 & 5.0B Photo Worlds
 
 **Built by Eric Levin** for **Mach9 — Software Engineer, 3D Graphics (Digital Surveyor · San Francisco, SoMa)**
 
@@ -8,49 +8,41 @@
 
 ---
 
-## Why Pure WebGPU Compute (Zero WebGL2 Fallback)
+## Core Architecture (Zero WebGL2 · Pure WebGPU + Pure Rust WASM SIMD128)
 
-Hardware `GL_POINTS` rasterizers in WebGL2 waste 75% of fragment throughput on 2×2 pixel-quad helper lanes for sub-pixel LiDAR points, stall on CPU per-node draw calls, and lock vertex bandwidth to a fixed stride regardless of camera distance.
-
-**Surveyor Engine** removes WebGL2 completely in favor of a zero-dependency **Pure WebGPU TypeScript + WGSL compute architecture** grounded in **Schütz et al. (HPG 2022)** adaptive-precision point rasterization and **Zwicker / Botsch EWA** 2D Gaussian Surfel splatting:
-
-1. **Sharded 16 B/pt Structure-of-Arrays (SoA) Point Store (up to 500M stored points / 7.45 GiB VRAM):**
-   - `8,192` points per Morton-ordered tight spatial batch (`61,035` batches at 500M < 65,535 WebGPU dispatch limit).
-   - Four 4-byte streams per shard (up to 512 MiB per stream → only **4 shards** for 500M points on high-VRAM adapters, automatically sharding down to 128 MiB on conservative adapters):
-     - `Phi` (4 B): top 10 bits per axis (`10/10/10`) → ~4–8 mm coarse precision.
-     - `Plo` (4 B): low 10 bits per axis (`10/10/10`) → **20 bits/axis = ~4–8 µm precision!**
-     - `A` (4 B): RGB8 albedo + 8-bit ASPRS classification.
-     - `N` (4 B): 16-bit octahedral surface normal + 8-bit LiDAR intensity + 8-bit material/uplight flags.
-   - Far batches touch **only `Phi` (4 B/pt)** during depth rasterization; near batches touch `Phi + Plo` (8 B/pt); `A` and `N` are **never read** during depth rasterization — only for the ~1M winning screen pixels!
-2. **GPU Frustum Culling, R3 Low-Discrepancy Prefix LOD & Early-Z Atomic Rejection:**
-   - `cullBatches` runs 1 thread per batch (<0.05 ms), performing 6-plane Gribb–Hartmann frustum culling, cross-section slab rejection, adaptive precision selection (`4 B` vs `8 B`), and uniform R3 prefix LOD sizing, writing directly into per-shard `dispatchWorkgroupsIndirect` arguments.
-   - Non-atomic early-Z pre-check (`if (zKey <= atomicLoad(&depthBuf[pix])) continue;`) eliminates >90% of atomic memory contention before `atomicMax`.
-   - Strictly `<= 8` storage buffers per shader stage (100% portable WebGPU baseline — zero unsafe extensions required).
-3. **Unified Pipeline → Order-Independent 2D Gaussian Surfels (EWA / 2DGS) & 3DGS `.PLY` Export:**
-   - One click switches the exact same sharded GPU point store into perspective-correct, tangent-aligned **2D Gaussian Surfels** (`splatBuild` → `splatDepth` → additive `rgba16float` Gaussian `exp(-2.75 · r²)` `splatAccum` → `splatResolve`), plus **Surfel-Initialized 3DGS `.PLY`** export (`SH0`, flat tangent discs, normal-aligned quaternions).
-4. **Live Per-Pixel Solarpunk Twilight Projection Show & Analytical Mirror Lagoon:**
-   - `resolve` runs per visible screen pixel (~1–2M pixels), evaluating Eye-Dome Lighting (Boucheny 2009), animated Flower-of-Life & 12-petal Rose Window architectural lighting, analytical lagoon reflections, and ±60 mm RANSAC plane deviation heatmaps at constant pixel cost independent of whether 10M or 500M points are stored.
-5. **Survey-Grade Float64 RTC Precision & GPU CAD Queries (`QUERY_WGSL`):**
-   - Full Float64 NAD83 / UTM Zone 10N (`EPSG:26910`, SF Marina: `E 548,542.184 m`, `N 4,183,841.642 m`) camera-relative RTC transforms with a live **F32 Jitter** toggle showing exact 25 cm raw Float32 collapse.
-   - Zero-pass GPU cursor picking (reads a 9×9 pixel window = 2.5 KB from `winGbuf` in `< 1.8 ms`).
-   - GPU radius & cross-section slab queries (`QUERY_WGSL`) feeding Float64 3×3 Jacobi PCA curb/edge snapping, 160-iteration RANSAC construction plane extraction, live 2D elevation profiles, AutoCAD `.DXF` & `.GeoJSON` export, and drag-and-drop real `.LAS` / `.PLY` / `.XYZ` import.
+1. **12 B/pt & 8 B/pt Sharded SoA Compute Rasterizer (10M → 2.0B Resident Points):**
+   - Tightly packed 12 B/pt (`Phi` 4B + `Plo` 4B + packed `AN` 4B = 20-bit/axis ~8 µm precision) for `Lite 10M` → `Ultra 500M` (`5.59 GiB`), and 8 B/pt (`Phi` + `AN`) for **`Titan 2.0B` (`14.91 GiB`, 15 shards, 244,141 batches)**.
+   - Hardware `enable subgroups;` warp coalescing (`subgroupMax`, `subgroupShuffleXor`, `@builtin(subgroup_invocation_id)`), `wgWon` workgroup skip flag in `rasterId`, `frameTag` eliminating 41 MB/frame `winGbuf` clears, and **2-phase conservative current-frame Hi-Z** (`hizDown0/1` → `retestHiZ`) for zero orbit popping.
+2. **5.00 Billion Canonical Point 4-District HLOD Virtual Octree + O(1) GPU LRU VRAM Cache (`610,351` Nodes):**
+   - Flat non-traversal GPU HLOD culler (`0.030 ms`) with exact bottom-up nested AABBs, monotone point-to-AABB `nodeWantRefine`, and full ancestor-chain gating (mathematically zero cracks & zero double-draw overlap).
+   - Fixed-size GPU LRU VRAM arena pool auto-scales from `131,072` slots (`1.07B` cached points on RTX 5090) down to `2,048` slots (`16.7M` on phones), streaming live at `+2,700 pages/s` (`>22M pts/s`) via Reserve → Fill → Publish.
+3. **Pure Rust WebAssembly (`wasm32-unknown-unknown` + `simd128`) Core (`wasm-core/`, 221 KB / ~78 KB gzip):**
+   - Zero `wasm-bindgen` bloat; auto-probes SIMD128 via `WebAssembly.validate` and loads `surveyor_core_simd.wasm` or `surveyor_core_scalar.wasm`.
+   - `octree_pager.rs`: O(1) leaf-only LRU + atomic sibling-group Mode 0 HLOD & non-evictable `STATE_RESERVED` Mode 1 COPC pager.
+   - `laz_packer.rs`: 4-wide SIMD128 30-bit Morton + global bit-reversed Van der Corput Prefix-LOD stratifier (**16.1–21.5M pts/s**), binary LAS 1.2–1.4 parser, and pure-Rust `laz` v1.4 LayeredChunked COPC decompressor (**2.90–3.09M pts/s**).
+   - `cad_f64.rs`: Strict deterministic IEEE-754 Float64 two-pass Jacobi PCA, seeded `xoshiro128++` 160-trial MSAC/RANSAC + 6-iter Huber IRLS (**2.82–3.10× faster than JS**), Karney/Krüger 6th-order GRS80 UTM 10N ↔ Geodetic (`<0.5 mm` round-trip), and binary 3DGS `.PLY` exporter.
+4. **Real HTTP `Range:` (`206 Partial Content`) COPC 1.0 (`.copc.laz`) Streaming (`src/engine/copcStreamer.ts`):**
+   - Fetches ONLY `bytes=0-4095` (LAS 1.4 + `copc` VLR + `laszip encoded` VLR) → root hierarchy page → concurrent octree LAZ v1.4 chunks via HTTP `206` (or zero-RAM `File.slice()` for multi-GB local `.copc.laz` files). Includes bundled real `public/samples/sf-marina-viaduct.copc.laz` (98,304 PDRF 7 points across 21 octree nodes, 781 KB).
+5. **5.00 Billion Point Image-to-World System + Earth First-Person Walk/Fly (`src/engine/imageWorld.ts`, `firstPersonControls.ts`, `depthPipeline.ts`, `server/index.mjs`):**
+   - Turns **ANY photograph** into an explorable 5.00B-point 3D world with LDI disocclusion synthesis behind foreground silhouettes, procedural 3D surface micro-relief, 360° palette-matched surround continuation, bilinear ground heightfield collision, and Earth-style Pointer Lock + WASD Walk/Jump/Fly controls.
+   - Instant free **in-browser WebGPU** depth pass (`onnx-community/depth-anything-v2-small`, Apache-2.0) + optional **Railway SHA-256 cached API + Hugging Face ZeroGPU `Ruicheng/MoGe-2` (MIT)** backend (`server/index.mjs` + `railway.toml`).
+   - Ships with 3 instant-load Codex Solarpunk showcase worlds (`?world=canyon`, `?world=conservatory`, `?world=observatory`).
 
 ---
 
-## Measured Real-World Benchmarks (Headless Chrome WebGPU · RTX 5090 Blackwell · 1440×900)
+## Measured Real-World Benchmarks (Headless Chrome WebGPU · RTX 5090 Blackwell · 1440×900 · 0 Errors)
 
-Every profile materializes genuine stored 20-bit points in VRAM via one-time GPU compute (`generateBatches`), with real `timestamp-query` GPU pass timings and **0 console / WebGPU validation errors**:
-
-| Hardware Profile | Target Device | Stored Points | Resident VRAM | Shards | GPU Materialize | Render Mode | Drawn Points / Surfels | Measured GPU Pass |
-|---|---|---:|---:|---:|---:|---|---:|---:|
-| **Lite** | Integrated / Mobile WebGPU | 10,002,432 | 153 MB | 1 | 8.7 ms | LiDAR + EDL (LOD) | 2.75M pts | **0.21 ms** |
-| **Air M5** | MacBook Air M5 (Balanced) | 50,003,968 | 763 MB | 1 | 33.2 ms | LiDAR + EDL (LOD) | 15.8M pts | **0.61 ms** |
-| **M3 Max** | MacBook Pro M3 Max (High) | 150,003,712 | 2.24 GiB | 2 | 92.6 ms | LiDAR + EDL (LOD) | 55.0M pts | **1.43 ms** |
-| **PC Ultra** | RTX 5090 / High-VRAM PC | **499,998,720** | **7.45 GiB** | 4 | **251.9 ms** | LiDAR + EDL (LOD ON) | **204.3M pts** | **3.80 ms** |
-| **PC Ultra** | RTX 5090 (Brute Force) | **499,998,720** | **7.45 GiB** | 4 | **251.9 ms** | **Brute Force (LOD OFF)** | **465.9M pts** | **8.16 ms** *(57.1 B pts/s)* |
-| **PC Ultra** | RTX 5090 (2DGS EWA) | **499,998,720** | **7.45 GiB** | 4 | — | **2D Gaussian Surfels** | **2.95M surfels** | **3.08 ms** |
-
-*(Auto-detected on boot from `adapter.info` + `adapter.limits` with OOM-guarded `pushErrorScope('out-of-memory')` allocation probing and automatic fallback so lower-VRAM devices never crash.)*
+| Tier / Mode | Canonical / Stored | Resident VRAM / Transfer | Boot / Gen | Drawn / Throughput | Measured GPU Pass |
+|---|---|---:|---:|---:|---:|
+| **Lite 10M** | 10.0M resident | 114.5 MB (12 B/pt) | 10.7 ms | LOD + Subgroups | **0.171 ms** |
+| **Air M5 50M** | 50.0M resident | 572.5 MB (12 B/pt) | 25.1 ms | LOD + Subgroups | **0.376 ms** |
+| **M3 Max 150M** | 150.0M resident | 1.68 GiB (12 B/pt) | 78.5 ms | LOD + Subgroups | **1.192 ms** |
+| **PC Ultra 500M** | 500.0M resident | 5.59 GiB (12 B/pt) | 252 ms | LOD + 2-Phase Hi-Z | **1.147 ms** |
+| **PC Ultra Brute** | 500.0M resident | 5.59 GiB (12 B/pt) | — | 420.3M pts drawn | **10.08 ms** *(41.7B pts/s)* |
+| **PC Titan 2.0B** | **2.00B resident** | **14.91 GiB** (8 B/pt, 15 shards) | 455 ms | 118.5M pts (LOD) | **3.775 ms** |
+| **Virtual 5.0B Octree** | **5.00B canonical** (610K nodes) | O(1) GPU LRU (up to 1.07B cache) | 389 ms | 4.8M–21.9M drawn | **0.25–0.56 ms** |
+| **Photo World 5.0B** | **5.00B canonical** (LDI + 360°) | ~780 KB photo + 16-bit depth | 211–224 ms | 46M–79M (+2,730 pg/s) | **1.12–2.01 ms** |
+| **COPC 1.0 Range** | 98,304 LAZ v1.4 (21 nodes) | 784 KB (23× HTTP 206) | 31.8 ms WASM | **3.09M LAZ pts/s** | **0.242 ms** |
 
 ---
 
@@ -58,18 +50,8 @@ Every profile materializes genuine stored 20-bit points in VRAM via one-time GPU
 
 ```bash
 npm install
-npm test        # 6/6 geometry, DF64 RTC, RANSAC, Jacobi PCA & AutoCAD DXF unit tests
+npm test        # 15/15 geometry, Karney GRS80, Float64 PCA/IRLS, SIMD128 packer, LRU pager & real LAZ v1.4 COPC tests
 npm run dev     # http://localhost:5189/ (landing + walkthrough) & /demo.html (fullscreen)
 npm run build   # TypeScript strict check + Vite production bundle
+node server/index.mjs   # Full-stack Railway-ready HTTP Range (206) + /api/depth server
 ```
-
-## Source Map
-
-- `src/engine/profiles.ts` — 4 hardware profiles (`lite`, `air-m5`, `m3-max`, `pc-ultra`), adapter heuristics & OOM-safe VRAM probing
-- `src/engine/sceneSpec.ts` — Solarpunk Marina Viaduct & Botanical Rotunda spatial catalog & Morton-sorted 48 B batch compiler
-- `src/engine/webgpuShaders.ts` — Complete WGSL compute & render pipeline (`generate`, `cull`, `rasterDepth`, `rasterId`, `resolve`, `splat*`, `query`, `cadOverlay`)
-- `src/engine/webgpuRenderer.ts` — Sharded Pure WebGPU renderer, zero-pass 9×9 picking, `QUERY_WGSL` client, 3DGS `.PLY` exporter & GPU timestamp profiler
-- `src/engine/math.ts` & `src/engine/cadTools.ts` — Float64 UTM/RTC, WebGPU Gribb–Hartmann frustum extraction, 3×3 Jacobi PCA, RANSAC plane fitting, AutoCAD `.DXF` & `.GeoJSON` export
-- `src/engine/pointCloudLoader.ts` — Browser-side `.LAS` (1.2–1.4), `.PLY`, and `.XYZ` importer packing straight into the same 20-bit SoA GPU batch format
-- `src/app/workbenchUi.ts` — Streamlined floating-glass UI (5 core CAD tools, 4 hardware profile pills, LiDAR ↔ 2D Surfels toggle)
-- `src/app/behindTheScenesModal.ts` — Interactive technical deep-dive modal with SVG pipeline diagrams, WebGL2 vs. WebGPU trade-offs, and primary graphics literature links

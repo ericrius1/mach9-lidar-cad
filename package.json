@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "Pure WebGPU 500M-Point LiDAR & 2D Gaussian Surfel CAD Workbench on @ericrius1/weft — Palace of Fine Arts, San Francisco + Mach9 3D Graphics Showcase by Eric Levin",
+  "description": "Surveyor Engine — Pure WebGPU 5.0B Virtual Octree, 2.0B Resident Titan, Pure Rust WASM SIMD128 + HTTP Range COPC LAZ v1.4 & 5.0B Photo-to-World CAD Workbench by Eric Levin",
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
