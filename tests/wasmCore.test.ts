@@ -327,4 +327,81 @@ describe('Rust WebAssembly SIMD128 Core — Math, Data & Pager Invariants', () =
     expect(entries[0]).toEqual({ level: 0, x: 0, y: 0, z: 0, offset: 8192, byteSize: 14500, pointCount: 4096 });
     expect(entries[1]).toEqual({ level: 1, x: 1, y: 0, z: 1, offset: 22692, byteSize: 320, pointCount: -1 });
   });
+
+  it('decompresses real SF Marina .copc.laz (21 LAZ v1.4 LayeredChunked octree nodes = 98,304 pts) via Rust WASM', async () => {
+    const core = await loadSimdCore();
+    const copcBytes = await readWasmBytes(new URL('../public/samples/sf-marina-viaduct.copc.laz', import.meta.url));
+    // Simulate Range bytes=0-4095 header + VLR fetch!
+    const hdrSlice = copcBytes.subarray(0, 4096);
+    const info = core.copcParseHeaderVlr(hdrSlice);
+    expect(info).not.toBeNull();
+    expect(info!.totalPoints).toBe(98_304);
+    expect(info!.pdrf).toBe(7);
+
+    const vlr = core.copcExtractLaszipVlr(hdrSlice);
+    expect(vlr).not.toBeNull();
+    expect(vlr!.byteLength).toBeGreaterThanOrEqual(34);
+
+    // Simulate Range fetch of root hierarchy page!
+    const hierSlice = copcBytes.subarray(info!.rootHierOffset, info!.rootHierOffset + info!.rootHierSize);
+    const nodes = core.copcParseHierarchyPage(hierSlice);
+    expect(nodes.length).toBe(21);
+
+    const t0 = performance.now();
+    let totalDecoded = 0;
+    let sawRoadClass = false;
+    let sawBldgClass = false;
+    for (const nd of nodes) {
+      const chunk = copcBytes.subarray(nd.offset, nd.offset + nd.byteSize);
+      const dec = core.copcDecodeLazChunk(
+        chunk,
+        vlr!,
+        nd.pointCount,
+        info!.pdrf,
+        info!.pointRecordLen,
+        info!.scale,
+        info!.offset,
+        [info!.center[0], info!.center[1], 0],
+      );
+      expect(dec).not.toBeNull();
+      expect(dec!.count).toBe(nd.pointCount);
+      totalDecoded += dec!.count;
+      for (let i = 0; i < dec!.count; i += 64) {
+        const cls = dec!.rgba[i * 4 + 3];
+        if (cls === 11) sawRoadClass = true;
+        if (cls === 6) sawBldgClass = true;
+      }
+    }
+    const ms = performance.now() - t0;
+    expect(totalDecoded).toBe(98_304);
+    expect(sawRoadClass).toBe(true);
+    expect(sawBldgClass).toBe(true);
+    console.log(`[BENCH] Pure-Rust WASM LAZ v1.4 COPC decode: ${totalDecoded.toLocaleString()} pts across 21 nodes in ${ms.toFixed(2)}ms (${(totalDecoded / (ms / 1000) / 1e6).toFixed(2)} M pts/s)`);
+  });
+
+  it('enforces true Mode 1 COPC async Reserve -> Publish / Cancel non-evictable slot lifecycle', async () => {
+    const core = await loadSimdCore();
+    const parents = new Int32Array([-1, 0, 0]);
+    const childFirst = new Uint32Array([1, 0, 0]);
+    const childCount = new Uint8Array([2, 0, 0]);
+    const levels = new Uint8Array([0, 1, 1]);
+    expect(core.initPager(3, 2, 1, parents, childFirst, childCount, levels)).toBe(true);
+
+    // Reserve node 0 & node 1 (fills both slots as STATE_RESERVED — MUST NOT be evictable even after 20 frames!)
+    const r0 = core.pagerReserveNode(0, 1);
+    const r1 = core.pagerReserveNode(1, 1);
+    expect(r0).not.toBeNull();
+    expect(r1).not.toBeNull();
+    // Node 2 cannot evict in-flight STATE_RESERVED slots!
+    expect(core.pagerReserveNode(2, 25)).toBeNull();
+    // Cancel node 1 -> frees its slot cleanly -> node 2 can now reserve!
+    expect(core.pagerCancelNode(1)).toBe(true);
+    const r2 = core.pagerReserveNode(2, 26);
+    expect(r2).not.toBeNull();
+    // Publish node 0 -> emits PT_RESIDENT_BIT | slot!
+    const pub = core.pagerPublishNode(0, 27);
+    expect(pub).not.toBeNull();
+    expect(pub![0]).toBe(0);
+    expect((pub![1] & 0x40000000) !== 0).toBe(true);
+  });
 });

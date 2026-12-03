@@ -99,9 +99,11 @@ export function mountLidarWorkbench(opts: MountWorkbenchOptions): LidarCadWorkbe
               <button type="button" data-action="export-3dgs">Export 3DGS .PLY (Surfels SH0)</button>
               <button type="button" data-action="export-geojson">Export .GeoJSON</button>
               <hr />
+              <button type="button" data-action="stream-copc-demo">Stream Demo COPC (.copc.laz Range)</button>
+              <button type="button" data-action="stream-copc-url">Stream COPC from URL...</button>
               <label class="wb-file-item">
-                Load .LAS / .PLY / .XYZ
-                <input type="file" accept=".las,.ply,.xyz,.pts,.csv,.txt" data-file-input hidden />
+                Load .COPC.LAZ / .LAS / .PLY / .XYZ
+                <input type="file" accept=".laz,.las,.ply,.xyz,.pts,.csv,.txt" data-file-input hidden />
               </label>
               <button type="button" data-action="clear-cad">Clear CAD Entities</button>
             </div>
@@ -316,6 +318,18 @@ export function mountLidarWorkbench(opts: MountWorkbenchOptions): LidarCadWorkbe
   container.querySelector('[data-action="export-geojson"]')?.addEventListener('click', () => {
     exportDropdown.hidden = true;
     wb.exportGeoJSON();
+  });
+  container.querySelector('[data-action="stream-copc-demo"]')?.addEventListener('click', () => {
+    exportDropdown.hidden = true;
+    void wb.streamCopcDemo();
+  });
+  container.querySelector('[data-action="stream-copc-url"]')?.addEventListener('click', () => {
+    exportDropdown.hidden = true;
+    const url = window.prompt(
+      'Enter a CORS-enabled .copc.laz URL (HTTP Range 206 Partial Content streaming):',
+      'https://s3.amazonaws.com/hobu-lidar/autzen-classified.copc.laz',
+    );
+    if (url && url.trim()) void wb.streamCopcFromUrl(url.trim());
   });
   container.querySelector('[data-action="clear-cad"]')?.addEventListener('click', () => {
     exportDropdown.hidden = true;

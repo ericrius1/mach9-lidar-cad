@@ -478,3 +478,176 @@ pub extern "C" fn copc_parse_hierarchy_page(
     }
     count as u32
 }
+
+/// Scans LAS 1.4 header VLRs for the `laszip encoded` VLR (`record_id == 22204`) required to
+/// decompress COPC octree LAZ chunks! Writes `[payload_offset, payload_len]` into `out_off_len`.
+/// Returns 0 on success, negative on not found / invalid header.
+#[no_mangle]
+pub extern "C" fn copc_extract_laszip_vlr(
+    buf_ptr: *const u8,
+    buf_len: usize,
+    out_off_len_ptr: *mut u32,
+) -> i32 {
+    if buf_ptr.is_null() || out_off_len_ptr.is_null() || buf_len < 375 {
+        return -1;
+    }
+    let buf = unsafe { std::slice::from_raw_parts(buf_ptr, buf_len) };
+    if &buf[0..4] != b"LASF" {
+        return -2;
+    }
+    let header_size = rd_u16(buf, 94) as usize;
+    let num_vlrs = rd_u32(buf, 100) as usize;
+    let mut off = header_size;
+    for _ in 0..num_vlrs {
+        if off + 54 > buf_len {
+            break;
+        }
+        let user_id = &buf[off + 2..off + 18];
+        let rec_id = rd_u16(buf, off + 18);
+        let payload_len = rd_u16(buf, off + 20) as usize;
+        let payload_off = off + 54;
+        if user_id.starts_with(b"laszip encoded") && rec_id == 22204 && payload_off + payload_len <= buf_len {
+            let out = unsafe { std::slice::from_raw_parts_mut(out_off_len_ptr, 2) };
+            out[0] = payload_off as u32;
+            out[1] = payload_len as u32;
+            return 0;
+        }
+        off = payload_off + payload_len;
+    }
+    -3
+}
+
+/// Decompresses ONE raw COPC 1.0 LAZ v1.4 octree node chunk (no chunk table!) directly in pure Rust
+/// WASM using `laz` (`LayeredPointRecordDecompressor` / `SequentialPointRecordDecompressor`), applies
+/// exact IEEE-754 Float64 camera-relative origin subtraction `(i32 * scale + offset) - origin`, and
+/// outputs local Float32 XYZ + RGBA (with ASPRS class in A) + 8-bit intensity!
+///
+/// `params_f64` (11 x f64): `[sx, sy, sz, ox, oy, oz, originX, originY, originZ, minZ, maxZ]`
+/// Returns decoded point count on success, 0 on error.
+#[no_mangle]
+pub extern "C" fn copc_decode_laz_chunk_to_local_f32(
+    chunk_ptr: *const u8,
+    chunk_len: usize,
+    vlr_ptr: *const u8,
+    vlr_len: usize,
+    point_count: usize,
+    pdrf: u32,
+    rec_len: usize,
+    params_f64_ptr: *const f64,
+    out_xyz_ptr: *mut f32,
+    out_rgba_ptr: *mut u8,
+    out_inten_ptr: *mut u8,
+) -> u32 {
+    if chunk_ptr.is_null()
+        || vlr_ptr.is_null()
+        || params_f64_ptr.is_null()
+        || out_xyz_ptr.is_null()
+        || out_rgba_ptr.is_null()
+        || out_inten_ptr.is_null()
+        || chunk_len == 0
+        || vlr_len < 34
+        || point_count == 0
+        || rec_len < 20
+        || rec_len > 512
+    {
+        return 0;
+    }
+
+    let chunk = unsafe { std::slice::from_raw_parts(chunk_ptr, chunk_len) };
+    let vlr_bytes = unsafe { std::slice::from_raw_parts(vlr_ptr, vlr_len) };
+    let params = unsafe { std::slice::from_raw_parts(params_f64_ptr, 11) };
+    let xyz_out = unsafe { std::slice::from_raw_parts_mut(out_xyz_ptr, point_count * 3) };
+    let rgba_out = unsafe { std::slice::from_raw_parts_mut(out_rgba_ptr, point_count * 4) };
+    let inten_out = unsafe { std::slice::from_raw_parts_mut(out_inten_ptr, point_count) };
+
+    use laz::record::RecordDecompressor;
+    let Ok(vlr) = laz::LazVlr::read_from(&mut std::io::Cursor::new(vlr_bytes)) else {
+        return 0;
+    };
+
+    let sx = params[0];
+    let sy = params[1];
+    let sz = params[2];
+    let ox = params[3];
+    let oy = params[4];
+    let oz = params[5];
+    let orig_x = params[6];
+    let orig_y = params[7];
+    let orig_z = params[8];
+    let min_z = params[9];
+    let z_span = (params[10] - min_z).max(1.0);
+
+    let rgb_off: Option<usize> = match pdrf & 0x3f {
+        2 => Some(20),
+        3 | 5 => Some(28),
+        7 | 8 | 10 => Some(30),
+        _ => None,
+    };
+    let cls_off: usize = if (pdrf & 0x3f) >= 6 { 16 } else { 15 };
+
+    let is_layered = rd_u16(vlr_bytes, 0) == 3; // LASzip VLR byte 0..2: 3 = LayeredChunked (LAS 1.4 / COPC 1.0)
+    let mut decomp: Box<dyn RecordDecompressor<std::io::Cursor<&[u8]>>> =
+        if is_layered {
+            let mut d = laz::record::LayeredPointRecordDecompressor::new(std::io::Cursor::new(chunk));
+            if d.set_fields_from(vlr.items()).is_err() {
+                return 0;
+            }
+            Box::new(d)
+        } else {
+            let mut d = laz::record::SequentialPointRecordDecompressor::new(std::io::Cursor::new(chunk));
+            if d.set_fields_from(vlr.items()).is_err() {
+                return 0;
+            }
+            Box::new(d)
+        };
+
+    let mut rec = vec![0u8; rec_len];
+    let mut decoded = 0usize;
+    for i in 0..point_count {
+        if decomp.decompress_next(&mut rec).is_err() {
+            break;
+        }
+        let wx = rd_i32(&rec, 0) as f64 * sx + ox;
+        let wy = rd_i32(&rec, 4) as f64 * sy + oy;
+        let wz = rd_i32(&rec, 8) as f64 * sz + oz;
+        xyz_out[i * 3] = (wx - orig_x) as f32;
+        xyz_out[i * 3 + 1] = (wy - orig_y) as f32;
+        xyz_out[i * 3 + 2] = (wz - orig_z) as f32;
+
+        let raw_int = rd_u16(&rec, 12);
+        let inten8 = if raw_int > 255 { (raw_int >> 8) as u8 } else { raw_int as u8 };
+        inten_out[i] = inten8;
+
+        let cls = if (pdrf & 0x3f) >= 6 {
+            rec[cls_off]
+        } else {
+            rec[cls_off] & 0x1f
+        };
+
+        let (r, g, b) = if let Some(ro) = rgb_off {
+            if ro + 6 <= rec_len {
+                let rr = rd_u16(&rec, ro);
+                let gg = rd_u16(&rec, ro + 2);
+                let bb = rd_u16(&rec, ro + 4);
+                let to8 = |v: u16| if v > 255 { (v >> 8) as u8 } else { v as u8 };
+                (to8(rr), to8(gg), to8(bb))
+            } else {
+                (inten8, inten8, inten8)
+            }
+        } else {
+            let t = ((wz - min_z) / z_span).clamp(0.0, 1.0);
+            (
+                (55.0 + t * 185.0) as u8,
+                (115.0 + (1.0 - (t - 0.5).abs() * 2.0) * 115.0) as u8,
+                (215.0 - t * 145.0) as u8,
+            )
+        };
+        rgba_out[i * 4] = r;
+        rgba_out[i * 4 + 1] = g;
+        rgba_out[i * 4 + 2] = b;
+        rgba_out[i * 4 + 3] = cls;
+        decoded += 1;
+    }
+
+    decoded as u32
+}

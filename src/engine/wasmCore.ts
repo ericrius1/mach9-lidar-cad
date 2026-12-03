@@ -99,6 +99,20 @@ interface SurveyorWasmExports extends WebAssembly.Exports {
   ): number;
   copc_parse_header_vlr(bufPtr: number, bufLen: number, outInfoF64: number): number;
   copc_parse_hierarchy_page(pagePtr: number, pageLen: number, outEntriesPtr: number, maxEntries: number): number;
+  copc_extract_laszip_vlr(bufPtr: number, bufLen: number, outOffLenPtr: number): number;
+  copc_decode_laz_chunk_to_local_f32(
+    chunkPtr: number,
+    chunkLen: number,
+    vlrPtr: number,
+    vlrLen: number,
+    pointCount: number,
+    pdrf: number,
+    recLen: number,
+    paramsF64Ptr: number,
+    outXyzPtr: number,
+    outRgbaPtr: number,
+    outIntenPtr: number,
+  ): number;
 
   // cad_f64.rs
   pca_3x3_f64(ptsPtr: number, count: number, outPtr: number): number;
@@ -546,6 +560,80 @@ export class SurveyorWasmCore {
     } finally {
       this.ex.wasm_free(inPtr, pageBytes.byteLength);
       this.ex.wasm_free(outPtr, maxEntries * 32);
+    }
+  }
+
+  /** Extracts raw `laszip encoded` VLR payload bytes (record_id=22204) from a LAS 1.4/COPC header buffer. */
+  copcExtractLaszipVlr(headerAndVlrBytes: Uint8Array): Uint8Array | null {
+    const inPtr = this.mustAlloc(headerAndVlrBytes.byteLength);
+    const outPtr = this.mustAlloc(8);
+    try {
+      new Uint8Array(this.buf(), inPtr, headerAndVlrBytes.byteLength).set(headerAndVlrBytes);
+      const rc = this.ex.copc_extract_laszip_vlr(inPtr, headerAndVlrBytes.byteLength, outPtr);
+      if (rc !== 0) return null;
+      const meta = new Uint32Array(this.buf(), outPtr, 2);
+      const off = meta[0];
+      const len = meta[1];
+      if (off + len > headerAndVlrBytes.byteLength || len < 34) return null;
+      return headerAndVlrBytes.slice(off, off + len);
+    } finally {
+      this.ex.wasm_free(inPtr, headerAndVlrBytes.byteLength);
+      this.ex.wasm_free(outPtr, 8);
+    }
+  }
+
+  /**
+   * Decompresses ONE raw COPC 1.0 LAZ v1.4 octree node chunk directly in pure Rust WASM (`laz` crate)
+   * with exact Float64 camera-relative origin subtraction -> local Float32 XYZ + RGBA/ASPRS + Intensity!
+   */
+  copcDecodeLazChunk(
+    chunkBytes: Uint8Array,
+    laszipVlrBytes: Uint8Array,
+    pointCount: number,
+    pdrf: number,
+    recLen: number,
+    scale: Vec3,
+    offset: Vec3,
+    localOrigin: Vec3,
+    minZ = -5,
+    maxZ = 45,
+  ): { positions: Float32Array; rgba: Uint8Array; intensity: Uint8Array; count: number } | null {
+    if (pointCount <= 0 || chunkBytes.byteLength === 0) return null;
+    const cPtr = this.mustAlloc(chunkBytes.byteLength);
+    const vPtr = this.mustAlloc(laszipVlrBytes.byteLength);
+    const pPtr = this.mustAlloc(11 * 8);
+    const xyzPtr = this.mustAlloc(pointCount * 12);
+    const rgbaPtr = this.mustAlloc(pointCount * 4);
+    const intPtr = this.mustAlloc(pointCount);
+    try {
+      new Uint8Array(this.buf(), cPtr, chunkBytes.byteLength).set(chunkBytes);
+      new Uint8Array(this.buf(), vPtr, laszipVlrBytes.byteLength).set(laszipVlrBytes);
+      new Float64Array(this.buf(), pPtr, 11).set([
+        scale[0], scale[1], scale[2],
+        offset[0], offset[1], offset[2],
+        localOrigin[0], localOrigin[1], localOrigin[2],
+        minZ, maxZ,
+      ]);
+      const decoded = this.ex.copc_decode_laz_chunk_to_local_f32(
+        cPtr, chunkBytes.byteLength,
+        vPtr, laszipVlrBytes.byteLength,
+        pointCount, pdrf, recLen, pPtr,
+        xyzPtr, rgbaPtr, intPtr,
+      );
+      if (decoded === 0) return null;
+      return {
+        positions: new Float32Array(this.buf(), xyzPtr, decoded * 3).slice(),
+        rgba: new Uint8Array(this.buf(), rgbaPtr, decoded * 4).slice(),
+        intensity: new Uint8Array(this.buf(), intPtr, decoded).slice(),
+        count: decoded,
+      };
+    } finally {
+      this.ex.wasm_free(cPtr, chunkBytes.byteLength);
+      this.ex.wasm_free(vPtr, laszipVlrBytes.byteLength);
+      this.ex.wasm_free(pPtr, 11 * 8);
+      this.ex.wasm_free(xyzPtr, pointCount * 12);
+      this.ex.wasm_free(rgbaPtr, pointCount * 4);
+      this.ex.wasm_free(intPtr, pointCount);
     }
   }
 

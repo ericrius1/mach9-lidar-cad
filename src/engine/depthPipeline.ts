@@ -31,7 +31,12 @@ async function getBrowserDepthPipeline(
       progress: 0.08,
       label: 'Loading Transformers.js + Depth Anything V2 Small (Apache-2.0)...',
     });
-    const { pipeline, env } = await import('@huggingface/transformers');
+    // Load official @huggingface/transformers v3 ESM from jsDelivr on demand (avoids bundling 26 MB ort-wasm into static deploy!)
+    const hfUrl = 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.5.1';
+    const { pipeline, env } = (await import(/* @vite-ignore */ hfUrl)) as {
+      pipeline: (task: string, model: string, opts?: Record<string, unknown>) => Promise<unknown>;
+      env: { allowLocalModels: boolean };
+    };
     env.allowLocalModels = false;
     const progress_callback = (info: { status?: string; progress?: number; file?: string }) => {
       if (typeof info.progress === 'number') {

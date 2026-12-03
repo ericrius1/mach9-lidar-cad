@@ -29,6 +29,12 @@ import { PureWebGpuRenderer, WebGpuUnavailableError } from './webgpuRenderer';
 import { FirstPersonController, type MovementMode } from './firstPersonControls';
 import { IMAGE_WORLD_PRESETS, loadPresetImageWorld, type ImageWorldGpuPayload } from './imageWorld';
 import { generateImageWorldFromFile, type DepthBackendChoice } from './depthPipeline';
+import {
+  FileCopcByteSource,
+  HttpCopcByteSource,
+  streamCopcCloud,
+  type CopcByteSource,
+} from './copcStreamer';
 
 export type SimplifiedTool = 'inspect' | 'measure' | 'draft' | 'plane-ransac' | 'slice';
 export type CameraPresetId = 'overview' | 'viaduct' | 'rotunda';
@@ -707,10 +713,73 @@ export class LidarCadWorkbench {
     this.notify(true);
   }
 
-  // ---- Import & Exports (AutoCAD .DXF, Surfel-Initialized 3DGS .PLY, .GeoJSON) ----
+  // ---- Import, Real HTTP Range COPC (.copc.laz) Streaming & Exports ----
+
+  async streamCopcDemo(): Promise<void> {
+    await this.streamCopcFromUrl('./samples/sf-marina-viaduct.copc.laz', 'SF Marina Viaduct (.copc.laz)');
+  }
+
+  async streamCopcFromUrl(url: string, label?: string): Promise<void> {
+    await this.runCopcStream(new HttpCopcByteSource(url, label));
+  }
+
+  private async runCopcStream(source: CopcByteSource): Promise<void> {
+    if (!this.renderer) return;
+    try {
+      this.activeImageWorldId = null;
+      this.activeImageWorldTitle = null;
+      if (this.fp.isActive()) this.fp.exitToOrbit();
+      this.loadingProgress = 0.05;
+      this.loadingLabel = `Opening COPC ${source.label} via ${source.isHttpRange ? 'HTTP Range' : 'File.slice'}...`;
+      this.statusMessage = this.loadingLabel;
+      this.notify(true);
+
+      const res = await streamCopcCloud(source, {
+        maxPoints: 1_500_000,
+        concurrency: 6,
+        onProgress: (p) => {
+          const frac = p.nodesTotal > 0 ? 0.15 + 0.8 * (p.nodesLoaded / p.nodesTotal) : 0.1;
+          this.loadingProgress = Math.min(0.95, frac);
+          this.loadingLabel = p.label;
+          this.statusMessage = p.label;
+          this.notify(false);
+        },
+      });
+
+      this.origin = res.origin;
+      this.config.utmOrigin = [res.origin.easting, res.origin.northing, res.origin.elevation];
+      const up = await this.renderer.uploadExternalPointCloud(
+        res.positions,
+        res.rgba,
+        res.intensity,
+        `${source.label} (COPC LAZ v1.4)`,
+      );
+      this.camera.target = [0, 6, 4];
+      this.camera.yaw = -1.18;
+      this.camera.pitch = 0.36;
+      this.camera.distance = 62;
+      this.config.colorMode = 'rgb';
+      this.config.edlStrength = 0.65;
+      this.loadingProgress = 1;
+      this.loadingLabel = '';
+      const rangeStr = res.partial206Count > 0 ? `${res.partial206Count} HTTP 206 Range fetches` : `${res.rangeRequests} range reads`;
+      const mps = (res.pointCount / Math.max(0.5, res.totalDecodeMs)) / 1000;
+      this.statusMessage = `COPC 1.0 streamed: ${res.pointCount.toLocaleString()} LAZ v1.4 pts across ${res.nodesLoaded} octree nodes (${(res.bytesFetched / 1024).toFixed(0)} KB via ${rangeStr}, Rust WASM LAZ decode ${res.totalDecodeMs.toFixed(1)} ms = ${mps.toFixed(2)}M pts/s, ${up.vramMb.toFixed(1)} MB VRAM).`;
+      this.notify(true);
+    } catch (err) {
+      this.loadingLabel = '';
+      this.loadingProgress = 1;
+      this.statusMessage = `COPC stream failed: ${err instanceof Error ? err.message : String(err)}`;
+      this.notify(true);
+    }
+  }
 
   async importPointCloudFile(file: File): Promise<void> {
     if (!this.renderer) return;
+    if (/\.copc\.laz$/i.test(file.name) || /\.laz$/i.test(file.name)) {
+      await this.runCopcStream(new FileCopcByteSource(file));
+      return;
+    }
     try {
       this.loadingLabel = `Importing ${file.name}...`;
       this.loadingProgress = 0.25;

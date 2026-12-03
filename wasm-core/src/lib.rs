@@ -13,7 +13,7 @@ pub use cad_f64::*;
 pub use laz_packer::*;
 pub use octree_pager::*;
 
-const ABI_VERSION: u32 = 0x0003_0001;
+const ABI_VERSION: u32 = 0x0004_0001;
 
 #[no_mangle]
 pub extern "C" fn wasm_version() -> u32 {
