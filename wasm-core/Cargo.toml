@@ -1,0 +1,15 @@
+[package]
+name = "surveyor_core"
+version = "0.3.0"
+edition = "2021"
+description = "Pure Rust WebAssembly (wasm32 + simd128) core for Mach9 LiDAR-to-CAD & 5.0B Virtual Octree Workbench"
+
+[lib]
+crate-type = ["cdylib"]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

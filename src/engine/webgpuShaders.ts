@@ -1219,7 +1219,8 @@ fn nodeWantRefine(nd: VirtualNode, camPos: vec3f, projScale: f32, tau: f32) -> b
   if (nd.childCount == 0u) { return false; }
   let center = nd.origin + nd.extent * 0.5;
   let radius = length(nd.extent) * 0.5;
-  let dist = max(0.5, length(center - camPos) - radius * 0.65);
+  // Exact nested-sphere distance (no 0.65 factor -> mathematically monotone down the tree, Claude P0-1b!)
+  let dist = max(0.5, length(center - camPos) - radius);
   let pixelWorldSize = dist / max(projScale, 1.0);
   return nd.spacing > pixelWorldSize * tau;
 }
@@ -1268,9 +1269,12 @@ fn cullVirtualNodes(@builtin(global_invocation_id) gid: vec3u) {
   let parentWantRefine = (level == 0u) || nodeWantRefine(nodes[nd.parentIdx], camPos, projScale, tau);
   if (!parentWantRefine) { return; }
 
+  // Zero-overlap sibling-group gate (Claude P0-1a): a child draws ONLY if its parent has ALL children resident!
+  if (level > 0u && ((pageTable[nd.parentIdx] & 0x80000000u) == 0u)) { return; }
+
   let ptEntry = pageTable[nodeIdx];
   let isResident = (ptEntry & 0x40000000u) != 0u;
-  if (!isResident) { return; } // Parent is guaranteed resident and handles drawing + requesting us!
+  if (!isResident) { return; }
 
   let slotIdx = ptEntry & 0x00ffffffu;
   let allKidsRes = (ptEntry & 0x80000000u) != 0u;
@@ -1280,16 +1284,22 @@ fn cullVirtualNodes(@builtin(global_invocation_id) gid: vec3u) {
 
   let center = bMin + bExt * 0.5;
   let radius = length(bExt) * 0.5;
-  let dist = max(0.5, length(center - camPos) - radius * 0.65);
+  let dist = max(0.5, length(center - camPos) - radius);
   let pixelWorldSize = dist / max(projScale, 1.0);
 
   let selfWantRefine = nodeWantRefine(nd, camPos, projScale, tau);
   if (selfWantRefine && allKidsRes) {
-    return; // All children are resident and pass parentWantRefine bit-identically!
+    return; // All children are resident and pass parentWantRefine + allKidsRes bit-identically!
+  }
+
+  // 4. Conservative Hi-Z occlusion check BEFORE emitting child requests (Claude P0-3!)
+  if (u.prevCamAndHiz.w > 0.5 && isAabbHizOccluded(bMin, bMax, u.prevViewProj, u.prevCamAndHiz.xyz)) {
+    atomicAdd(&allIndirectAndCounters[68], 1u);
+    return;
   }
 
   if (selfWantRefine && !allKidsRes) {
-    // Emit missing children into request ring with SSE priority!
+    // Emit missing children into request ring with SSE priority (visible unoccluded nodes only!)
     let sse = nd.spacing / max(pixelWorldSize, 1e-5);
     let prioU = bitcast<u32>(max(sse, 0.0));
     for (var k = 0u; k < nd.childCount; k++) {
@@ -1302,13 +1312,7 @@ fn cullVirtualNodes(@builtin(global_invocation_id) gid: vec3u) {
         }
       }
     }
-    // Fall through and draw OURSELVES cleanly until children materialize!
-  }
-
-  // 4. Conservative Hi-Z occlusion check
-  if (u.prevCamAndHiz.w > 0.5 && isAabbHizOccluded(bMin, bMax, u.prevViewProj, u.prevCamAndHiz.xyz)) {
-    atomicAdd(&allIndirectAndCounters[68], 1u);
-    return;
+    // Fall through and draw OURSELVES cleanly until all siblings materialize!
   }
 
   // 5. Intra-page R3 prefix LOD + dynamic nearSplat

@@ -16,6 +16,7 @@
 import { type Vec3 } from './math';
 import { BATCH_SIZE } from './profiles';
 import { ASPRS_CLASS } from './rendererTypes';
+import type { SurveyorWasmCore } from './wasmCore';
 import {
   BATCH_HEADER_STRIDE_U32,
   MAT,
@@ -474,7 +475,7 @@ export function computePrimUvBounds(
     } else {
       for (let k = 0; k <= 2; k++) {
         const ang = (u0 + ((u1 - u0) * k) / 2) * Math.PI * 2;
-        const rIn = p.p0[3] * 0.3;
+        const rIn = p.p0[3] * 0.04;
         const x = cx + Math.cos(ang) * rIn;
         const y = cy + Math.sin(ang) * rIn;
         if (x < minX) minX = x; if (x > maxX) maxX = x;
@@ -482,8 +483,8 @@ export function computePrimUvBounds(
       }
     }
     return {
-      min: [Math.max(p.min[0], minX - pad), Math.max(p.min[1], minY - pad), Math.max(p.min[2], z0 - pad)],
-      max: [Math.min(p.max[0], maxX + pad), Math.min(p.max[1], maxY + pad), Math.min(p.max[2], z1 + pad)],
+      min: [Math.min(p.min[0], minX - pad), Math.min(p.min[1], minY - pad), Math.min(p.min[2], z0 - pad)],
+      max: [Math.max(p.max[0], maxX + pad), Math.max(p.max[1], maxY + pad), Math.max(p.max[2], z1 + pad)],
     };
   }
 
@@ -492,10 +493,12 @@ export function computePrimUvBounds(
     const H = p.p1[0], a0 = p.p1[1], a1 = p.p1[2];
     const sEl0 = Math.sqrt(Math.max(0.0001, v0));
     const sEl1 = Math.sqrt(Math.min(0.9999, v1));
-    const rMax = R * Math.sqrt(Math.max(0, 1 - sEl0 * sEl0)) + 0.35;
-    const rMin = v1 > 0.91 ? 0.2 : Math.max(0, R * Math.sqrt(Math.max(0, 1 - sEl1 * sEl1)) - 0.35);
-    const z0 = baseZ + H * sEl0 - 0.35;
-    const z1 = baseZ + H * sEl1 + (v1 > 0.91 ? 2.9 : 0.35);
+    // Lantern starts at sinEl > 0.92 => v > 0.92^2 = 0.8464 (fix Claude P0-2!)
+    const hitsLantern = v1 > 0.84;
+    const rMax = R * Math.sqrt(Math.max(0, 1 - sEl0 * sEl0)) + 0.40;
+    const rMin = hitsLantern ? 0.20 : Math.max(0, R * Math.sqrt(Math.max(0, 1 - sEl1 * sEl1)) - 0.40);
+    const z0 = baseZ + H * sEl0 - 0.40;
+    const z1 = baseZ + H * sEl1 + (hitsLantern ? 3.1 : 0.40);
     let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
     for (let k = 0; k <= 6; k++) {
       const ang = a0 + (a1 - a0) * (u0 + ((u1 - u0) * k) / 6);
@@ -517,7 +520,7 @@ export function computePrimUvBounds(
     const len = Math.hypot(p.p1[0], p.p1[1]) || 1;
     const ax = p.p1[0] / len, ay = p.p1[1] / len;
     const px = -ay, py = ax;
-    const rise = p.p1[2], thick = p.p1[3] * 1.4;
+    const rise = p.p1[2], thick = p.p1[3] * 1.45; // encloses 1.2x leaf width + rib bump (Claude P0-2!)
     let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity, minZ = Infinity, maxZ = -Infinity;
     for (let k = 0; k <= 4; k++) {
       const s = (u0 + ((u1 - u0) * k) / 4) * 2 - 1;
@@ -530,14 +533,14 @@ export function computePrimUvBounds(
         if (x < minX) minX = x; if (x > maxX) maxX = x;
         if (y < minY) minY = y; if (y > maxY) maxY = y;
       }
-      const zLo = cz + Math.min(0, rise * (1 - s * s)) - 0.35;
-      const zHi = cz + rise + 2.8;
+      const zLo = cz + Math.min(0, rise * (1 - s * s)) - 0.45;
+      const zHi = cz + rise + 2.9;
       if (zLo < minZ) minZ = zLo;
       if (zHi > maxZ) maxZ = zHi;
     }
     return {
-      min: [Math.max(p.min[0], minX - pad), Math.max(p.min[1], minY - pad), Math.max(p.min[2], minZ)],
-      max: [Math.min(p.max[0], maxX + pad), Math.min(p.max[1], maxY + pad), Math.min(p.max[2], maxZ)],
+      min: [minX - pad, minY - pad, minZ],
+      max: [maxX + pad, maxY + pad, maxZ],
     };
   }
 
@@ -583,10 +586,10 @@ export function computePrimUvBounds(
     };
   }
 
-  // BOX_STRUCT / CANOPY_TREE / TRANSIT_TRAM: exact conservative envelope (for BOX/TRAM multi-face sampling!)
+  // BOX_STRUCT / CANOPY_TREE / TRANSIT_TRAM: exact conservative envelope padded for flutes/cornices/jitter!
   return {
-    min: [p.min[0], p.min[1], p.min[2]],
-    max: [p.max[0], p.max[1], p.max[2]],
+    min: [p.min[0] - 0.18, p.min[1] - 0.18, p.min[2] - 0.12],
+    max: [p.max[0] + 0.18, p.max[1] + 0.18, p.max[2] + 0.22],
   };
 }
 
@@ -756,6 +759,23 @@ export function buildVirtualOctree(targetCanonicalPoints = 5_000_000_000): Virtu
     }
   }
 
+  // Bottom-up nesting pass (Claude P0-1b): grow every parent's AABB to strictly enclose all its children!
+  // Guarantees nested bounding spheres -> monotone HLOD refine test down the entire tree!
+  for (let i = nodeCount - 1; i >= 0; i--) {
+    const p = parents[i];
+    if (p < 0) continue;
+    const cMinX = origins[i * 3], cMinY = origins[i * 3 + 1], cMinZ = origins[i * 3 + 2];
+    const cMaxX = cMinX + extents[i * 3], cMaxY = cMinY + extents[i * 3 + 1], cMaxZ = cMinZ + extents[i * 3 + 2];
+    const pMinX = origins[p * 3], pMinY = origins[p * 3 + 1], pMinZ = origins[p * 3 + 2];
+    const pMaxX = pMinX + extents[p * 3], pMaxY = pMinY + extents[p * 3 + 1], pMaxZ = pMinZ + extents[p * 3 + 2];
+    const nMinX = Math.min(pMinX, cMinX), nMinY = Math.min(pMinY, cMinY), nMinZ = Math.min(pMinZ, cMinZ);
+    const nMaxX = Math.max(pMaxX, cMaxX), nMaxY = Math.max(pMaxY, cMaxY), nMaxZ = Math.max(pMaxZ, cMaxZ);
+    origins[p * 3] = nMinX; origins[p * 3 + 1] = nMinY; origins[p * 3 + 2] = nMinZ;
+    extents[p * 3] = Math.max(0.05, nMaxX - nMinX);
+    extents[p * 3 + 1] = Math.max(0.05, nMaxY - nMinY);
+    extents[p * 3 + 2] = Math.max(0.05, nMaxZ - nMinZ);
+  }
+
   // Pack exact 64-byte-per-node GPU buffer (VirtualNode struct in WGSL)
   const nodeBuffer = new ArrayBuffer(nodeCount * VIRTUAL_NODE_STRIDE_U32 * 4);
   const nf = new Float32Array(nodeBuffer);
@@ -842,15 +862,22 @@ export class VirtualPageCache {
   cachedPages = 0;
   pagedInTotal = 0;
   evictedTotal = 0;
+  readonly usingWasm: boolean;
+  private readonly wasm: SurveyorWasmCore | null;
 
   // Reusable scratch buffers for zero-GC request sorting
   private seenStamp: Uint32Array;
   private stampGen = 1;
 
-  constructor(tree: VirtualOctreeData, maxSlots: number) {
+  constructor(tree: VirtualOctreeData, maxSlots: number, wasm: SurveyorWasmCore | null = null) {
     this.tree = tree;
     this.maxSlots = Math.max(tree.pinnedNodeCount + 256, maxSlots);
     this.arenaCount = Math.ceil(this.maxSlots / ARENA_SLOTS);
+    this.wasm =
+      wasm && wasm.initPager(tree.nodeCount, this.maxSlots, 0, tree.nodeParent, tree.nodeChildFirst, tree.nodeChildCount, tree.nodeLevel)
+        ? wasm
+        : null;
+    this.usingWasm = this.wasm !== null;
 
     this.pageTableU32 = new Uint32Array(tree.nodeCount);
     this.slotHeadersBuf = new ArrayBuffer(this.maxSlots * BATCH_HEADER_STRIDE_U32 * 4);
@@ -914,6 +941,17 @@ export class VirtualPageCache {
     this.slotHeadersU32[o + 11] = nodeIdx;
   }
 
+  /** True iff `slot` is on the active resident leaf cut (no all-children-resident override, Claude P0-4) */
+  isOnActiveCut(slot: number): boolean {
+    const node = this.slotToNode[slot];
+    if (node < 0) return false;
+    return (this.pageTableU32[node] & PT_ALL_KIDS_BIT) === 0;
+  }
+
+  private lruInList(slot: number): boolean {
+    return this.lruHead === slot || this.prevSlot[slot] >= 0 || this.nextSlot[slot] >= 0;
+  }
+
   private assignNodeToSlot(
     nodeIdx: number,
     slot: number,
@@ -925,16 +963,25 @@ export class VirtualPageCache {
     this.nodeToSlot[nodeIdx] = slot;
     this.pinnedSlot[slot] = pin ? 1 : 0;
     this.lastTouchedFrame[slot] = frameNum;
-    if (!pin) this.lruPushTail(slot);
+    // Leaf-only LRU invariant (Claude P1-2): insert into LRU only if unpinned AND currently has 0 resident children!
+    if (!pin && this.residentChildCount[nodeIdx] === 0) {
+      this.lruPushTail(slot);
+    }
 
     const kids = this.tree.nodeChildCount[nodeIdx];
     const allKids = kids > 0 && this.residentChildCount[nodeIdx] === kids ? PT_ALL_KIDS_BIT : 0;
     this.pageTableU32[nodeIdx] = (slot & PT_SLOT_MASK) | PT_RESIDENT_BIT | allKids;
     dirtyNodes.push(nodeIdx);
 
-    // Update parent's resident child counter & atomic `allChildrenResident` bit!
+    // Update parent: remove parent from leaf-only LRU once it gains a resident child!
     const parent = this.tree.nodeParent[nodeIdx];
     if (parent >= 0) {
+      if (this.residentChildCount[parent] === 0) {
+        const pSlot = this.nodeToSlot[parent];
+        if (pSlot >= 0 && this.lruInList(pSlot)) {
+          this.lruRemove(pSlot);
+        }
+      }
       this.residentChildCount[parent]++;
       if (this.residentChildCount[parent] === this.tree.nodeChildCount[parent]) {
         this.pageTableU32[parent] = (this.pageTableU32[parent] | PT_ALL_KIDS_BIT) >>> 0;
@@ -950,22 +997,81 @@ export class VirtualPageCache {
     return { nodeIdx, slotIdx: slot, arenaIdx, localSlot: slot - arenaIdx * ARENA_SLOTS };
   }
 
+  /** Applies Rust WASM pager output (jobs + dirty page-table pairs) to CPU mirrors in O(jobs + dirty) */
+  private applyWasmOutputs(
+    jobsU32: Uint32Array,
+    jobCount: number,
+    dirtyPairs: Uint32Array,
+    dirtyCount: number,
+  ): { jobs: VirtualPageFillJob[]; dirtyNodes: number[] } {
+    const jobs: VirtualPageFillJob[] = new Array(jobCount);
+    const dirtyNodes: number[] = new Array(dirtyCount);
+    for (let i = 0; i < dirtyCount; i++) {
+      const nId = dirtyPairs[i * 2];
+      const ptVal = dirtyPairs[i * 2 + 1];
+      const oldSlot = this.nodeToSlot[nId];
+      this.pageTableU32[nId] = ptVal;
+      dirtyNodes[i] = nId;
+      if ((ptVal & PT_RESIDENT_BIT) !== 0) {
+        const slot = ptVal & PT_SLOT_MASK;
+        this.nodeToSlot[nId] = slot;
+        this.slotToNode[slot] = nId;
+      } else if (oldSlot >= 0) {
+        this.nodeToSlot[nId] = -1;
+        if (this.slotToNode[oldSlot] === nId) this.slotToNode[oldSlot] = -1;
+      }
+    }
+    for (let i = 0; i < jobCount; i++) {
+      const nodeIdx = jobsU32[i * 4];
+      const slotIdx = jobsU32[i * 4 + 1];
+      const arenaIdx = jobsU32[i * 4 + 2];
+      const localSlot = jobsU32[i * 4 + 3];
+      this.writeSlotHeader(slotIdx, nodeIdx);
+      jobs[i] = { nodeIdx, slotIdx, arenaIdx, localSlot };
+    }
+    return { jobs, dirtyNodes };
+  }
+
   /** Pins all Level 0 roots (and Level 1 blocks if the VRAM pool has headroom) for instant zero-hole boot! */
   allocateInitialPinnedPages(): { jobs: VirtualPageFillJob[]; dirtyNodes: number[] } {
+    const maxInitLevel = this.maxSlots >= 6000 ? 1 : 0;
+    const pinL1 = this.maxSlots >= 12000;
+    if (this.wasm) {
+      const res = this.wasm.pagerPinInitial(maxInitLevel, pinL1, Math.min(8192, this.maxSlots));
+      this.cachedPages = res.jobCount;
+      this.pagedInTotal = res.jobCount;
+      return this.applyWasmOutputs(res.jobs, res.jobCount, res.dirtyPairs, res.dirtyCount);
+    }
     const jobs: VirtualPageFillJob[] = [];
     const dirtyNodes: number[] = [];
-    // Always pin L0 roots; also preload L1 if pool >= 6,000 slots so city looks sharp on frame 1!
-    const maxInitLevel = this.maxSlots >= 6000 ? 1 : 0;
     for (let n = 0; n < this.tree.nodeCount; n++) {
       const lvl = this.tree.nodeLevel[n];
-      if (lvl > maxInitLevel) break; // BFS order guarantees levels are monotonic!
+      if (lvl > maxInitLevel) break;
       if (this.freeTop <= 0) break;
       const slot = this.freeStack[--this.freeTop];
-      // Pin L0 permanently; L1 can remain pinned if pool >= 12,000, else enters LRU
-      const pin = lvl === 0 || this.maxSlots >= 12000;
+      const pin = lvl === 0 || pinL1;
       jobs.push(this.assignNodeToSlot(n, slot, pin, 1, dirtyNodes));
     }
     return { jobs, dirtyNodes };
+  }
+
+  /** Single-call per-frame LRU tick: routes directly through Rust WASM `octree_pager.rs` when active! */
+  tickFromGpu(
+    touchBits: Uint32Array,
+    reqRaw: Uint32Array,
+    reqCount: number,
+    maxPages: number,
+    frameNum: number,
+  ): { jobs: VirtualPageFillJob[]; dirtyNodes: number[] } {
+    if (this.wasm) {
+      const res = this.wasm.pagerTick(touchBits, reqRaw, reqCount, maxPages, frameNum);
+      this.cachedPages = res.stats.cachedPages;
+      this.pagedInTotal = res.stats.pagedInTotal;
+      this.evictedTotal = res.stats.evictedTotal;
+      return this.applyWasmOutputs(res.jobs, res.jobCount, res.dirtyPairs, res.dirtyCount);
+    }
+    this.touchFromBitset(touchBits, frameNum);
+    return this.processRequests(reqRaw, reqCount, maxPages, frameNum);
   }
 
   /** Fast bit-scan update of LRU MRU positions from GPU `touchBits` (16 KB bitset) */
@@ -980,7 +1086,7 @@ export class VirtualPageCache {
         const slot = (wIdx << 5) | bit;
         if (slot < this.maxSlots && this.slotToNode[slot] >= 0) {
           this.lastTouchedFrame[slot] = frameNum;
-          if (this.pinnedSlot[slot] === 0 && this.lruTail !== slot) {
+          if (this.pinnedSlot[slot] === 0 && this.lruInList(slot) && this.lruTail !== slot) {
             this.lruRemove(slot);
             this.lruPushTail(slot);
           }
@@ -989,11 +1095,11 @@ export class VirtualPageCache {
     }
   }
 
-  /** Evicts one cold leaf slot (never pinned, never used in last 8 frames, never with resident children) */
+  /** True O(1) leaf-only LRU eviction (only evictable leaves sit in the LRU list — Claude P1-2!) */
   private evictColdLeafSlot(frameNum: number, dirtyNodes: number[]): number {
     let cur = this.lruHead;
     let steps = 0;
-    while (cur >= 0 && steps < 2048) {
+    while (cur >= 0 && steps < 64) {
       const next = this.nextSlot[cur];
       const node = this.slotToNode[cur];
       if (
@@ -1013,6 +1119,13 @@ export class VirtualPageCache {
           if (this.residentChildCount[parent] > 0) this.residentChildCount[parent]--;
           this.pageTableU32[parent] = (this.pageTableU32[parent] & ~PT_ALL_KIDS_BIT) >>> 0;
           dirtyNodes.push(parent);
+          // Re-insert parent into leaf-only LRU once all its children have been evicted!
+          if (this.residentChildCount[parent] === 0) {
+            const pSlot = this.nodeToSlot[parent];
+            if (pSlot >= 0 && this.pinnedSlot[pSlot] === 0 && !this.lruInList(pSlot)) {
+              this.lruPushTail(pSlot);
+            }
+          }
         }
         this.cachedPages--;
         this.evictedTotal++;
@@ -1025,8 +1138,8 @@ export class VirtualPageCache {
   }
 
   /**
-   * Processes GPU SSE page requests: prioritizes highest screen-space error nodes, allocates free or
-   * evicted LRU slots while maintaining the Hierarchy Residency Invariant, and returns fill jobs!
+   * Processes GPU SSE page requests as atomic sibling groups (Claude P0-1a):
+   * prioritizes highest-SSE parent groups so all siblings load together cleanly with zero partial overlap!
    */
   processRequests(
     reqRaw: Uint32Array,
@@ -1041,37 +1154,56 @@ export class VirtualPageCache {
       this.stampGen = 1;
     }
 
-    const candidates: Array<{ node: number; prio: number }> = [];
+    // Group requests by parent node so sibling groups allocate atomically as a unit!
+    const parentGroups: Array<{ parent: number; prio: number }> = [];
     const cap = Math.min(reqCount, Math.floor(reqRaw.length / 2));
     for (let i = 0; i < cap; i++) {
       const node = reqRaw[i * 2];
       const prio = reqRaw[i * 2 + 1];
       if (node >= this.tree.nodeCount) continue;
-      if (this.nodeToSlot[node] >= 0) continue; // Already resident
-      if (this.seenStamp[node] === this.stampGen) continue;
+      if (this.nodeToSlot[node] >= 0) continue;
       const parent = this.tree.nodeParent[node];
-      if (parent >= 0 && this.nodeToSlot[parent] < 0) continue; // Parent must be resident first!
-      this.seenStamp[node] = this.stampGen;
-      candidates.push({ node, prio });
+      if (parent < 0 || this.nodeToSlot[parent] < 0) continue;
+      if (this.seenStamp[parent] === this.stampGen) continue;
+      this.seenStamp[parent] = this.stampGen;
+      parentGroups.push({ parent, prio });
     }
 
-    if (candidates.length === 0) return { jobs: [], dirtyNodes: [] };
-    candidates.sort((a, b) => b.prio - a.prio);
+    if (parentGroups.length === 0) return { jobs: [], dirtyNodes: [] };
+    parentGroups.sort((a, b) => b.prio - a.prio);
 
     const jobs: VirtualPageFillJob[] = [];
     const dirtyNodes: number[] = [];
-    const limit = Math.min(maxPages, candidates.length);
 
-    for (let i = 0; i < limit; i++) {
-      const node = candidates[i].node;
-      let slot = -1;
-      if (this.freeTop > 0) {
-        slot = this.freeStack[--this.freeTop];
-      } else {
-        slot = this.evictColdLeafSlot(frameNum, dirtyNodes);
+    for (let g = 0; g < parentGroups.length && jobs.length < maxPages; g++) {
+      const parent = parentGroups[g].parent;
+      const firstKid = this.tree.nodeChildFirst[parent];
+      const kidCount = this.tree.nodeChildCount[parent];
+      // Count missing siblings in this group
+      const missing: number[] = [];
+      for (let k = 0; k < kidCount; k++) {
+        const cId = firstKid + k;
+        if (this.nodeToSlot[cId] < 0) missing.push(cId);
       }
-      if (slot < 0) break;
-      jobs.push(this.assignNodeToSlot(node, slot, false, frameNum, dirtyNodes));
+      if (missing.length === 0 || jobs.length + missing.length > maxPages) continue;
+
+      // Reserve slots for the entire sibling group before committing any
+      const slots: number[] = [];
+      for (let m = 0; m < missing.length; m++) {
+        let s = -1;
+        if (this.freeTop > 0) s = this.freeStack[--this.freeTop];
+        else s = this.evictColdLeafSlot(frameNum, dirtyNodes);
+        if (s < 0) break;
+        slots.push(s);
+      }
+      if (slots.length < missing.length) {
+        // Return reserved slots if cache couldn't fit the full sibling group
+        for (const s of slots) this.freeStack[this.freeTop++] = s;
+        break;
+      }
+      for (let m = 0; m < missing.length; m++) {
+        jobs.push(this.assignNodeToSlot(missing[m], slots[m], false, frameNum, dirtyNodes));
+      }
     }
 
     return { jobs, dirtyNodes };

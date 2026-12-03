@@ -54,6 +54,7 @@ import {
   type VirtualPageFillJob,
   buildVirtualOctree,
 } from './virtualOctree';
+import { getWasmCoreSync, initWasmCore } from './wasmCore';
 import {
   CAD_OVERLAY_WGSL,
   CULL_VIRTUAL_WGSL,
@@ -542,6 +543,8 @@ export class PureWebGpuRenderer {
       maxStorageBuffersPerShaderStage: Math.max(8, adapter.limits.maxStorageBuffersPerShaderStage),
     };
     const device = await adapter.requestDevice({ requiredFeatures, requiredLimits });
+    // Load pure Rust WASM SIMD128 core in parallel (38 KB gzipped, ~4 ms)
+    await initWasmCore('./wasm/').catch(() => null);
     return new PureWebGpuRenderer(canvas, adapter, device, gpuInfo, onDeviceLost);
   }
 
@@ -805,7 +808,8 @@ export class PureWebGpuRenderer {
       return { totalPoints: this.totalPoints, genMs: 0, vramMb: this.vramMb, shardCount: 0, actualProfileId: this.activeProfileId };
     }
 
-    const cache = new VirtualPageCache(tree, chosenSlots);
+    const wasmCore = getWasmCoreSync();
+    const cache = new VirtualPageCache(tree, chosenSlots, wasmCore);
     this.virtualCache = cache;
     this.compiledScene = null;
     this.activeProfileId = profileId;
@@ -855,7 +859,8 @@ export class PureWebGpuRenderer {
 
     this.ensureSurfelBuffer(prof.maxSurfels);
 
-    // Allocate fixed page-local SoA arenas (8 B/pt: Phi + AN, 16,384 slots = 134.2M pts per arena!)
+    // Allocate fixed page-local SoA arenas guarded by out-of-memory error scope (Claude P1-1!)
+    this.device.pushErrorScope('out-of-memory');
     const arenas: VirtualArenaGpu[] = [];
     for (let a = 0; a < cache.arenaCount; a++) {
       const slotsHere = Math.min(ARENA_SLOTS, cache.maxSlots - a * ARENA_SLOTS);
@@ -885,14 +890,20 @@ export class PureWebGpuRenderer {
         splatBuildBindGroup: null,
       });
     }
+    const arenaOom = await this.device.popErrorScope();
+    if (arenaOom) {
+      for (const a of arenas) { a.phiBuf.destroy(); a.anBuf.destroy(); }
+      this.destroyVirtualResources();
+      return this.loadResidentProfile('air-m5', onProgress);
+    }
     this.virtualArenas = arenas;
 
-    // Pin & materialize initial L0 + L1 city overview pages on GPU (instant boot <150 ms!)
+    // Reserve -> Fill -> Publish order (Claude Q1a!): materialize pinned L0+L1 BEFORE publishing pageTable!
     onProgress?.(0.55, 'Materializing pinned L0/L1 bayfront overview pages on GPU...');
     const init = cache.allocateInitialPinnedPages();
     this.device.queue.writeBuffer(this.batchHeaderBuf, 0, cache.slotHeadersBuf);
-    this.device.queue.writeBuffer(this.virtPageTableBuf, 0, cache.pageTableU32);
     await this.dispatchVirtualFillJobs(init.jobs, true);
+    this.device.queue.writeBuffer(this.virtPageTableBuf, 0, cache.pageTableU32);
 
     const tauF32 = new Float32Array([0.65]);
     const tauU32 = new Uint32Array(tauF32.buffer)[0];
@@ -1021,6 +1032,7 @@ export class PureWebGpuRenderer {
       const ploArr = new Uint32Array(ptsInShard);
       const anArr = new Uint32Array(ptsInShard);
 
+      const wasmPacker = getWasmCoreSync();
       for (let lb = 0; lb < cntB; lb++) {
         const b = firstB + lb;
         const startGlobal = b * BATCH_SIZE;
@@ -1028,20 +1040,52 @@ export class PureWebGpuRenderer {
         const cnt = Math.min(BATCH_SIZE, n - startGlobal);
         let minX = Infinity, minY = Infinity, minZ = Infinity;
         let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
-        for (let i = 0; i < cnt; i++) {
-          const p = (startGlobal + i) * 3;
-          const x = positions[p], y = positions[p + 1], z = positions[p + 2];
-          if (x < minX) minX = x; if (x > maxX) maxX = x;
-          if (y < minY) minY = y; if (y > maxY) maxY = y;
-          if (z < minZ) minZ = z; if (z > maxZ) maxZ = z;
+        let ex = 0.05, ey = 0.05, ez = 0.05;
+
+        if (wasmPacker && cnt >= 64) {
+          // Rust WASM SIMD128 4-wide Morton + Van der Corput prefix-LOD stratification + 20-bit pack!
+          const packed = wasmPacker.packPointsSimd(
+            positions.subarray(startGlobal * 3, (startGlobal + cnt) * 3),
+            rgba.subarray(startGlobal * 4, (startGlobal + cnt) * 4),
+            intensity.subarray(startGlobal, startGlobal + cnt),
+          );
+          minX = packed.min[0]; minY = packed.min[1]; minZ = packed.min[2];
+          ex = packed.extent[0]; ey = packed.extent[1]; ez = packed.extent[2];
+          maxX = minX + ex; maxY = minY + ey; maxZ = minZ + ez;
+          phiArr.set(packed.phi, startInShard);
+          ploArr.set(packed.plo, startInShard);
+          anArr.set(packed.an, startInShard);
+        } else {
+          for (let i = 0; i < cnt; i++) {
+            const p = (startGlobal + i) * 3;
+            const x = positions[p], y = positions[p + 1], z = positions[p + 2];
+            if (x < minX) minX = x; if (x > maxX) maxX = x;
+            if (y < minY) minY = y; if (y > maxY) maxY = y;
+            if (z < minZ) minZ = z; if (z > maxZ) maxZ = z;
+          }
+          ex = Math.max(0.05, maxX - minX);
+          ey = Math.max(0.05, maxY - minY);
+          ez = Math.max(0.05, maxZ - minZ);
+
+          const stride = cnt === BATCH_SIZE ? 2657 : 1;
+          for (let i = 0; i < cnt; i++) {
+            const srcLocal = (i * stride) % cnt;
+            const gIdx = startGlobal + srcLocal;
+            const p = gIdx * 3;
+            const qx = Math.min(1048575, Math.max(0, Math.round(((positions[p] - minX) / ex) * 1048575)));
+            const qy = Math.min(1048575, Math.max(0, Math.round(((positions[p + 1] - minY) / ey) * 1048575)));
+            const qz = Math.min(1048575, Math.max(0, Math.round(((positions[p + 2] - minZ) / ez) * 1048575)));
+            const uplight = Math.min(3, Math.floor(((intensity[gIdx] ?? 180) / 255) * 3.99));
+            const dst = startInShard + i;
+            phiArr[dst] = (((qx >> 10) & 1023) | (((qy >> 10) & 1023) << 10) | (((qz >> 10) & 1023) << 20) | (uplight << 30)) >>> 0;
+            ploArr[dst] = ((qx & 1023) | ((qy & 1023) << 10) | ((qz & 1023) << 20)) >>> 0;
+            const c4 = gIdx * 4;
+            anArr[dst] = packAnCpu(rgba[c4], rgba[c4 + 1], rgba[c4 + 2], 0, 0, 1, 2, rgba[c4 + 3] || 1);
+          }
         }
         if (minX < sceneMin[0]) sceneMin[0] = minX; if (maxX > sceneMax[0]) sceneMax[0] = maxX;
         if (minY < sceneMin[1]) sceneMin[1] = minY; if (maxY > sceneMax[1]) sceneMax[1] = maxY;
         if (minZ < sceneMin[2]) sceneMin[2] = minZ; if (maxZ > sceneMax[2]) sceneMax[2] = maxZ;
-
-        const ex = Math.max(0.05, maxX - minX);
-        const ey = Math.max(0.05, maxY - minY);
-        const ez = Math.max(0.05, maxZ - minZ);
         const spacing = Math.sqrt(Math.max(0.5, ex * ey + ey * ez + ez * ex) / Math.max(1, cnt));
 
         const off = b * BATCH_HEADER_STRIDE_U32;
@@ -1055,23 +1099,6 @@ export class PureWebGpuRenderer {
         cpuOrigins[b * 3] = minX; cpuOrigins[b * 3 + 1] = minY; cpuOrigins[b * 3 + 2] = minZ;
         cpuExtents[b * 3] = ex;   cpuExtents[b * 3 + 1] = ey;   cpuExtents[b * 3 + 2] = ez;
         cpuShardIdx[b] = shardIdx; cpuStartInShard[b] = startInShard; cpuCounts[b] = cnt;
-
-        // Coprime stride permutation inside each batch so prefix LOD thins spatially uniformly!
-        const stride = cnt === BATCH_SIZE ? 2657 : 1;
-        for (let i = 0; i < cnt; i++) {
-          const srcLocal = (i * stride) % cnt;
-          const gIdx = startGlobal + srcLocal;
-          const p = gIdx * 3;
-          const qx = Math.min(1048575, Math.max(0, Math.round(((positions[p] - minX) / ex) * 1048575)));
-          const qy = Math.min(1048575, Math.max(0, Math.round(((positions[p + 1] - minY) / ey) * 1048575)));
-          const qz = Math.min(1048575, Math.max(0, Math.round(((positions[p + 2] - minZ) / ez) * 1048575)));
-          const uplight = Math.min(3, Math.floor(((intensity[gIdx] ?? 180) / 255) * 3.99));
-          const dst = startInShard + i;
-          phiArr[dst] = (((qx >> 10) & 1023) | (((qy >> 10) & 1023) << 10) | (((qz >> 10) & 1023) << 20) | (uplight << 30)) >>> 0;
-          ploArr[dst] = ((qx & 1023) | ((qy & 1023) << 10) | ((qz & 1023) << 20)) >>> 0;
-          const c4 = gIdx * 4;
-          anArr[dst] = packAnCpu(rgba[c4], rgba[c4 + 1], rgba[c4 + 2], 0, 0, 1, 2, rgba[c4 + 3] || 1);
-        }
       }
 
       const bytes = Math.max(16, ptsInShard * 4);
@@ -1656,8 +1683,11 @@ export class PureWebGpuRenderer {
       recordTs && this.tsQuerySet ? { timestampWrites: { querySet: this.tsQuerySet, beginningOfPassWriteIndex: b, endOfPassWriteIndex: e } } : {};
 
     if (hasScene && this.depthBuf && this.winGbuf && this.depthTex && this.splatAccumTex) {
-      // ONLY clear depthBuf (5 MB) — NO 41 MB clearBuffer(winGbuf) thanks to frameTag!
+      // ONLY clear depthBuf (5 MB); clear winGbuf once every 65,534 frames on frameTag wrap (Claude P1-3!)
       enc.clearBuffer(this.depthBuf);
+      if (frameTag === 1) {
+        enc.clearBuffer(this.winGbuf);
+      }
 
       if (isVirtual && this.virtualCache && this.virtCullBindGroup && this.virtIndirectAndCountersBuf && this.virtTouchBitsBuf) {
         // ============ 5.0B VIRTUAL OCTREE + GPU LRU CACHE PATH ============
@@ -1933,9 +1963,8 @@ export class PureWebGpuRenderer {
         touchReadRef.unmap();
         this.virtReadPending = false;
 
-        // O(1) LRU touch + top-SSE page allocation/eviction!
-        cacheRef.touchFromBitset(touchCopy, curFrame);
-        const { jobs, dirtyNodes } = cacheRef.processRequests(reqCopy, reqCount, 384, curFrame);
+        // O(1) LRU touch + top-SSE sibling-group allocation/eviction (accelerated by Rust WASM when active!)
+        const { jobs, dirtyNodes } = cacheRef.tickFromGpu(touchCopy, reqCopy, reqCount, 384, curFrame);
         if (jobs.length > 0 && this.batchHeaderBuf && this.virtPageTableBuf) {
           // Write updated slot headers (only newly allocated slots!)
           for (const j of jobs) {
@@ -2013,6 +2042,7 @@ export class PureWebGpuRenderer {
       }).catch(() => { this.tsPending = false; });
     }
 
+    const wasm = getWasmCoreSync();
     return {
       profileId: this.activeProfileId,
       profileLabel: this.customCloudLabel ? `Imported · ${this.customCloudLabel}` : this.activeProfileLabel || prof.shortLabel,
@@ -2020,6 +2050,8 @@ export class PureWebGpuRenderer {
       renderStyle: config.renderStyle,
       bytesPerPoint: this.activeBytesPerPoint,
       hasSubgroups: this.hasSubgroups,
+      hasWasmSimd: wasm?.hasSimd128 ?? false,
+      wasmActive: wasm !== null,
       hizEnabled: config.hizEnabled,
       isVirtual,
       canonicalPoints: isVirtual && this.virtualCache ? this.virtualCache.tree.canonicalPoints : this.totalPoints,
@@ -2224,7 +2256,8 @@ export class PureWebGpuRenderer {
         const vc = this.virtualCache;
         const sf = vc.slotHeadersF32;
         for (let s = 0; s < vc.maxSlots; s++) {
-          if (vc.slotToNode[s] < 0) continue;
+          // Cut-only queries (Claude P0-4): skip coarse parents whose children are all resident!
+          if (!vc.isOnActiveCut(s)) continue;
           const o = s * BATCH_HEADER_STRIDE_U32;
           const ox = sf[o], oy = sf[o + 1], oz = sf[o + 2];
           const mx = ox + sf[o + 4], my = oy + sf[o + 5], mz = oz + sf[o + 6];
@@ -2358,9 +2391,14 @@ export class PureWebGpuRenderer {
     }
   }
 
-  async export3dgsPlyAsync(maxSplats = 4000): Promise<Blob> {
+  async export3dgsPlyAsync(maxSplats = 4000, utmOrigin: Vec3 = [548542.184, 4183841.642, 2.9]): Promise<Blob> {
     const sample = await this.queryPointsAsync('radius', [0, 12, 16], 160, Math.min(maxSplats, MAX_QUERY_OUT));
     const n = sample.count;
+    const wasm = getWasmCoreSync();
+    if (wasm && n > 0) {
+      const bin = wasm.build3dgsPlyBinary(sample.xyz, sample.normals, sample.intensities, utmOrigin);
+      if (bin) return new Blob([bin as unknown as ArrayBuffer], { type: 'application/octet-stream' });
+    }
     const header = [
       'ply',
       'format ascii 1.0',

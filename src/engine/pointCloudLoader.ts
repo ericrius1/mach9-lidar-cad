@@ -1,5 +1,6 @@
 import { buildSpatialOctree, type PointCloudData } from './octree';
 import { type SurveyOrigin } from './math';
+import { getWasmCoreSync } from './wasmCore';
 
 export interface LoadedPointCloud {
   cloud: PointCloudData;
@@ -29,6 +30,22 @@ export async function loadPointCloudFile(file: File): Promise<LoadedPointCloud> 
 }
 
 function parseLAS(buffer: ArrayBuffer, fileName: string): LoadedPointCloud {
+  const wasm = getWasmCoreSync();
+  if (wasm) {
+    const parsed = wasm.parseLasToLocalF32(new Uint8Array(buffer), 2_000_000);
+    if (parsed && parsed.count > 0) {
+      const origin: SurveyOrigin = {
+        crsName: 'LAS Float64 RTC (Rust WASM)',
+        epsg: 'LOCAL-RTC',
+        easting: parsed.origin[0],
+        northing: parsed.origin[1],
+        elevation: parsed.origin[2],
+        siteLabel: `${fileName} (${parsed.count.toLocaleString()} pts · Rust WASM)`,
+      };
+      const cloud = buildSpatialOctree(parsed.positions, parsed.rgba, parsed.intensity, fileName);
+      return { cloud, origin };
+    }
+  }
   const dv = new DataView(buffer);
   const sig = String.fromCharCode(dv.getUint8(0), dv.getUint8(1), dv.getUint8(2), dv.getUint8(3));
   if (sig !== 'LASF') {

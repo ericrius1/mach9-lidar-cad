@@ -391,11 +391,12 @@ export function mountLidarWorkbench(opts: MountWorkbenchOptions): LidarCadWorkbe
       : `${fmtPts(t.drawnPoints)} drawn (${t.lodEnabled ? 'LOD' : 'Brute'})`;
     const hizStr = t.hizEnabled && t.hizCulledBatches > 0 ? ` · Hi-Z -${t.hizCulledBatches.toLocaleString()}` : '';
     const sgStr = t.hasSubgroups ? ' · Subgroups' : '';
+    const wasmStr = t.wasmActive ? (t.hasWasmSimd ? ' · WASM SIMD' : ' · WASM') : '';
     const storeHtml = t.isVirtual
       ? `<strong>${fmtPts(t.canonicalPoints)}</strong> virtual · <strong>${fmtPts(t.totalPoints)}</strong> cached (${t.cachedPages.toLocaleString()}/${t.maxCachePages.toLocaleString()} LRU${t.pagesInPerSec > 0 ? ` · +${t.pagesInPerSec}/s` : ''})`
       : `<strong>${fmtPts(t.totalPoints)}</strong> stored (${fmtVram(t.vramMb)} · ${t.bytesPerPoint} B/pt)`;
     telMetrics.innerHTML = `
-      <span class="wb-badge-gpu">Pure WebGPU${sgStr}</span>
+      <span class="wb-badge-gpu">Pure WebGPU${sgStr}${wasmStr}</span>
       <span>${storeHtml}</span>
       <span>· ${drawnStr}${hizStr}</span>
       <span>· <strong>${Math.round(t.fps)} FPS</strong> (${gpuStr})</span>

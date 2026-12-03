@@ -78,6 +78,8 @@ export interface FrameTelemetry {
   renderStyle: RenderStyle;
   bytesPerPoint: number;
   hasSubgroups: boolean;
+  hasWasmSimd: boolean;
+  wasmActive: boolean;
   hizEnabled: boolean;
   isVirtual: boolean;
   canonicalPoints: number;

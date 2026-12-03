@@ -24,6 +24,7 @@ import {
   type RenderStyle,
 } from './rendererTypes';
 import { MARINA_SURVEY_ORIGIN } from './sceneSpec';
+import { getWasmCoreSync } from './wasmCore';
 import { PureWebGpuRenderer, WebGpuUnavailableError } from './webgpuRenderer';
 
 export type SimplifiedTool = 'inspect' | 'measure' | 'draft' | 'plane-ransac' | 'slice';
@@ -116,6 +117,8 @@ export class LidarCadWorkbench {
     renderStyle: 'points',
     bytesPerPoint: 12,
     hasSubgroups: false,
+    hasWasmSimd: false,
+    wasmActive: false,
     hizEnabled: true,
     isVirtual: false,
     canonicalPoints: 0,
@@ -509,12 +512,40 @@ export class LidarCadWorkbench {
       this.notify(true);
       return;
     }
-    const plane = fitPlaneRansac(sample.xyz, 0.04, 160, label ?? `Plane ${this.doc.planes.length + 1}`);
+    const name = label ?? `Plane ${this.doc.planes.length + 1}`;
+    const wasm = getWasmCoreSync();
+    let plane: ConstructionPlane | null = null;
+    let solverTag = 'JS';
+    if (wasm) {
+      const wr = wasm.fitPlaneRansacIrlsF64(sample.xyz, 0.04, 160, 0x51a7_c0de);
+      if (wr && wr.inlierCount >= 12) {
+        const horiz = Math.hypot(wr.normal[0], wr.normal[1]);
+        const slopeDeg = Math.atan2(horiz, Math.abs(wr.normal[2])) * (180 / Math.PI);
+        const slopePct = Math.abs(wr.normal[2]) > 1e-4 ? (horiz / Math.abs(wr.normal[2])) * 100 : 999;
+        plane = {
+          id: `plane-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          name,
+          origin: wr.origin,
+          normal: wr.normal,
+          u: wr.u,
+          v: wr.v,
+          rmsErrorMm: wr.rms * 1000,
+          inlierCount: wr.inlierCount,
+          slopeDeg,
+          slopePct,
+          extent: 12.0,
+        };
+        solverTag = 'Rust WASM f64 IRLS';
+      }
+    }
+    if (!plane) {
+      plane = fitPlaneRansac(sample.xyz, 0.04, 160, name);
+    }
     if (!plane) return;
     this.doc.planes.push(plane);
     this.doc.activePlaneId = plane.id;
     this.config.colorMode = 'plane-deviation';
-    this.statusMessage = `RANSAC Plane fitted (${plane.inlierCount} GPU pts, RMS ${plane.rmsErrorMm.toFixed(1)} mm, slope ${plane.slopePct.toFixed(2)}%, query ${sample.queryMs.toFixed(1)} ms).`;
+    this.statusMessage = `RANSAC Plane fitted via ${solverTag} (${plane.inlierCount} GPU pts, RMS ${plane.rmsErrorMm.toFixed(1)} mm, slope ${plane.slopePct.toFixed(2)}%, query ${sample.queryMs.toFixed(1)} ms).`;
     this.notify(true);
   }
 

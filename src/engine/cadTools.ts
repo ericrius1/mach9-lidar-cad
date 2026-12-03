@@ -15,6 +15,7 @@ import {
 } from './math';
 import { type PointCloudData, queryPointsInRadius } from './octree';
 import { ASPRS_CLASS, type GpuPointSample } from './rendererTypes';
+import { getWasmCoreSync } from './wasmCore';
 
 export type CadTool =
   | 'inspect'
@@ -457,13 +458,24 @@ export function exportDeliverablesToDXF(doc: CadDocument, origin: SurveyOrigin):
   return lines.join('\n') + '\n';
 }
 
-/** Export drafted CAD deliverables to GeoJSON FeatureCollection with full NAD83 UTM coordinates */
+/** Export drafted CAD deliverables to GeoJSON FeatureCollection with full NAD83 UTM + Karney GRS80 Geodetic coordinates */
 export function exportDeliverablesToGeoJSON(doc: CadDocument, origin: SurveyOrigin): string {
   const features: unknown[] = [];
+  const wasm = getWasmCoreSync();
+  const toGeodetic = (utm: Vec3): [number, number, number] | undefined => {
+    if (!wasm) return undefined;
+    const [lat, lon] = wasm.utm10nToWgs84F64(utm[0], utm[1]);
+    return [Number(lon.toFixed(8)), Number(lat.toFixed(8)), Number(utm[2].toFixed(4))];
+  };
 
   for (const poly of doc.polylines) {
-    const coords = poly.points.map((p) => localToUtm(p, origin).map((v) => Number(v.toFixed(4))));
-    if (poly.closed && coords.length > 2) coords.push(coords[0]);
+    const utmPts = poly.points.map((p) => localToUtm(p, origin));
+    const coords = utmPts.map((u) => u.map((v) => Number(v.toFixed(4))));
+    const geoCoords = wasm ? utmPts.map((u) => toGeodetic(u)!) : undefined;
+    if (poly.closed && coords.length > 2) {
+      coords.push(coords[0]);
+      if (geoCoords) geoCoords.push(geoCoords[0]);
+    }
     features.push({
       type: 'Feature',
       properties: {
@@ -472,6 +484,7 @@ export function exportDeliverablesToGeoJSON(doc: CadDocument, origin: SurveyOrig
         crs: origin.epsg,
         totalLengthMeters: Number(poly.totalLengthM.toFixed(3)),
         areaSqMeters: poly.areaM2 !== undefined ? Number(poly.areaM2.toFixed(3)) : undefined,
+        geodeticGRS80: geoCoords,
       },
       geometry: {
         type: poly.closed ? 'Polygon' : 'LineString',
@@ -606,7 +619,12 @@ export function resolveGpuCadSnap(
     }
 
     // Check PCA linearity (wires, columns, bridge cables) vs planar surface denoise
-    const pca = computePCA(xyz);
+    // Uses deterministic two-pass mean-centered Float64 Rust WASM Jacobi PCA when available!
+    const wasm = getWasmCoreSync();
+    const wasmPca = wasm ? wasm.pca3x3F64(xyz) : null;
+    const pca = wasmPca
+      ? { centroid: wasmPca.centroid, values: wasmPca.evals, vectors: wasmPca.evecs }
+      : computePCA(xyz);
     const linearity = (pca.values[0] - pca.values[1]) / Math.max(1e-9, pca.values[0]);
     if (linearity > 0.62) {
       const dir = pca.vectors[0];
