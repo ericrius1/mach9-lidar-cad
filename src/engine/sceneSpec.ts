@@ -674,12 +674,40 @@ function expandBits10(v: number): number {
   return x;
 }
 
-function morton3D(nx: number, ny: number, nz: number): number {
+export function morton3D(nx: number, ny: number, nz: number): number {
   return (
     expandBits10(Math.floor(nx * 1023)) |
     (expandBits10(Math.floor(ny * 1023)) << 1) |
     (expandBits10(Math.floor(nz * 1023)) << 2)
   );
+}
+
+/** Packs architectural primitives into the 64-byte-per-record GPU primitive table */
+export function packPrimTableBuffer(primitives: ScenePrimitive[]): ArrayBuffer {
+  const primTableBuffer = new ArrayBuffer(Math.max(1, primitives.length) * PRIM_RECORD_STRIDE_U32 * 4);
+  const ptF32 = new Float32Array(primTableBuffer);
+  const ptU32 = new Uint32Array(primTableBuffer);
+  for (let i = 0; i < primitives.length; i++) {
+    const p = primitives[i];
+    const off = i * PRIM_RECORD_STRIDE_U32;
+    ptU32[off + 0] = p.primType;
+    ptU32[off + 1] = p.matId;
+    ptU32[off + 2] = p.asprsClass;
+    ptU32[off + 3] = 0;
+    ptF32[off + 4] = p.p0[0];
+    ptF32[off + 5] = p.p0[1];
+    ptF32[off + 6] = p.p0[2];
+    ptF32[off + 7] = p.p0[3];
+    ptF32[off + 8] = p.p1[0];
+    ptF32[off + 9] = p.p1[1];
+    ptF32[off + 10] = p.p1[2];
+    ptF32[off + 11] = p.p1[3];
+    ptF32[off + 12] = p.p2[0];
+    ptF32[off + 13] = p.p2[1];
+    ptF32[off + 14] = p.p2[2];
+    ptF32[off + 15] = p.p2[3];
+  }
+  return primTableBuffer;
 }
 
 /**
@@ -744,13 +772,14 @@ export function compileSceneBatches(
 
   interface RawBatch {
     primIndex: number;
+    primType: number;
+    tiledX: boolean;
     subIndex: number;
     subCount: number;
     min: Vec3;
     max: Vec3;
     morton: number;
     spacing: number;
-    classAndMat: number;
   }
 
   const rawBatches: RawBatch[] = [];
@@ -769,10 +798,8 @@ export function compileSceneBatches(
     const approxArea = Math.max(1.0, 2 * (dx * dy + dy * dz + dz * dx) * 0.35);
     const spacing = Math.sqrt(approxArea / (nSub * BATCH_SIZE));
 
-    const classAndMat = (p.asprsClass & 0xff) | ((p.matId & 0xff) << 8) | ((p.primType & 0xff) << 16);
-
-    // Spatial sub-batch tiling along the longest horizontal axis for planar/linear primitives!
-    // Keeps each batch AABB tight (~0.5-3 m) for 2-4 mm precision even in 8 B/pt (10-bit) mode AND tighter Hi-Z occlusion!
+    // Spatial sub-batch tiling along X for planar/linear primitives!
+    // Keeps each batch AABB tight (~0.5-3 m) for crisp precision in 8 B/pt mode AND tighter Hi-Z occlusion!
     const canTileX =
       nSub > 1 &&
       (p.primType === PRIM.ROAD_CROWN ||
@@ -798,13 +825,14 @@ export function compileSceneBatches(
         : mCode;
       rawBatches.push({
         primIndex: i,
+        primType: p.primType,
+        tiledX: canTileX,
         subIndex: s,
         subCount: nSub,
         min: bMin,
         max: bMax,
         morton: subMorton,
         spacing,
-        classAndMat,
       });
     }
   }
@@ -860,9 +888,10 @@ export function compileSceneBatches(
       bhF32[off + 6] = ez;
       bhU32[off + 7] = BATCH_SIZE;
       bhF32[off + 8] = b.spacing;
-      // Pack shardIndex (low 8) | subIndex (bits 8..19) | subCount (bits 20..31)
-      bhU32[off + 9] = (shardIdx & 0xff) | ((b.subIndex & 0xfff) << 8) | ((b.subCount & 0xfff) << 20);
-      bhU32[off + 10] = b.classAndMat;
+      // Full 16-bit subIndex (0..65535) | 16-bit subCount (1..65535) — zero 12-bit overflow!
+      bhU32[off + 9] = ((b.subIndex & 0xffff) | ((b.subCount & 0xffff) << 16)) >>> 0;
+      // typeFlags: shardIdx (0..7) | primType (8..15) | tiledX (bit 16)
+      bhU32[off + 10] = ((shardIdx & 0xff) | ((b.primType & 0xff) << 8) | (b.tiledX ? 0x10000 : 0)) >>> 0;
       bhU32[off + 11] = b.primIndex;
 
       cpuOrigins[bIdx * 3 + 0] = ox;
@@ -879,30 +908,7 @@ export function compileSceneBatches(
     shardIdx++;
   }
 
-  // Pack GPU Primitive Table (64 bytes per primitive: meta vec4u + p0 vec4f + p1 vec4f + p2 vec4f)
-  const primTableBuffer = new ArrayBuffer(primitives.length * PRIM_RECORD_STRIDE_U32 * 4);
-  const ptF32 = new Float32Array(primTableBuffer);
-  const ptU32 = new Uint32Array(primTableBuffer);
-  for (let i = 0; i < primitives.length; i++) {
-    const p = primitives[i];
-    const off = i * PRIM_RECORD_STRIDE_U32;
-    ptU32[off + 0] = p.primType;
-    ptU32[off + 1] = p.matId;
-    ptU32[off + 2] = p.asprsClass;
-    ptU32[off + 3] = 0;
-    ptF32[off + 4] = p.p0[0];
-    ptF32[off + 5] = p.p0[1];
-    ptF32[off + 6] = p.p0[2];
-    ptF32[off + 7] = p.p0[3];
-    ptF32[off + 8] = p.p1[0];
-    ptF32[off + 9] = p.p1[1];
-    ptF32[off + 10] = p.p1[2];
-    ptF32[off + 11] = p.p1[3];
-    ptF32[off + 12] = p.p2[0];
-    ptF32[off + 13] = p.p2[1];
-    ptF32[off + 14] = p.p2[2];
-    ptF32[off + 15] = p.p2[3];
-  }
+  const primTableBuffer = packPrimTableBuffer(primitives);
 
   return {
     primitives,

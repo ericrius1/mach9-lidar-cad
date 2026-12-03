@@ -19,10 +19,32 @@ export const COMMON_WGSL = /* wgsl */ `
 const PI: f32 = 3.14159265359;
 const TAU: f32 = 6.28318530718;
 
+// Zero-denormal 48-byte BatchHeader (16-byte aligned: origin(12)+u32(4), extent(12)+u32(4), 4x4B)
 struct BatchHeader {
-  originAndStart: vec4f, // xyz = origin, bitcast<u32>(w) = startInShard
-  extentAndCount: vec4f, // xyz = extent, bitcast<u32>(w) = count (<= 8192)
-  info: vec4u,           // x = bitcast<u32>(spacing), y = shard|subIdx<<8|subCnt<<20, z = cls|mat<<8|primType<<16, w = primIndex
+  origin: vec3f,
+  startInShard: u32,
+  extent: vec3f,
+  count: u32,
+  spacing: f32,
+  subMeta: u32,    // low 16 = subIdx (0..65535), high 16 = subCnt (1..65535)
+  typeFlags: u32,  // 0..7 = shard/arena, 8..15 = primType, bit 16 = tiledX, 17..23 = level
+  primIndex: u32,
+};
+
+// 64-byte sparse HLOD VirtualNode for 5.0B-point city-scale octree (16-byte aligned, zero denormals!)
+struct VirtualNode {
+  origin: vec3f,
+  parentIdx: u32,
+  extent: vec3f,
+  primAndLevel: u32, // 0..15 = primIdx, 16..23 = level, 24 = isLeaf
+  spacing: f32,
+  parentSpacing: f32,
+  childFirst: u32,
+  childCount: u32,
+  uvU: u32,          // low 16 = u0, high 16 = u1
+  uvV: u32,          // low 16 = v0, high 16 = v1
+  morton: u32,
+  count: u32,
 };
 
 struct PrimRecord {
@@ -33,16 +55,16 @@ struct PrimRecord {
 };
 
 struct VisBatch {
-  batchIdx: u32,
+  batchIdx: u32,  // resident batchIdx OR virtual slotIdx
   drawCount: u32,
-  flags: u32, // bit 0 = usePlo (20-bit), bit 1 = near2x2Splat
-  pad: u32,
+  flags: u32,     // bit 0 = usePlo (20-bit), bit 1 = near2x2Splat
+  wonDepth: u32,  // written by rasterDepth (1 if any point passed early-Z); rasterId skips if 0!
 };
 
 struct PixelHit {
-  id: u32,      // 1-indexed global point id ((batchIdx << 13 | localIdx) + 1), 0 = sky
+  id: u32,      // 1-indexed point/slot id ((batchOrSlot << 13 | localIdx) + 1), 0 = sky
   an: u32,      // packed 32-bit AN: R5|G5<<5|B5<<10|octNx5<<15|octNy5<<20|mat4<<25|clsIdx3<<29
-  uplight: u32, // uplight2 (from Phi bits 30..31) | extra flags
+  uplight: u32, // bits 0..1 = uplight2, bits 16..31 = frameTag (eliminates 41 MB clearBuffer(winGbuf)!)
   depthU: u32,  // inverted zKey
   wx: f32,
   wy: f32,
@@ -60,7 +82,7 @@ struct FrameUniforms {
   prevCamAndHiz: vec4f,      // 76..79:  xyz = prevCamPos, w = hizActive (1.0 when valid & enabled)
   utmOriginAndJitter: vec4f, // 80..83:  xyz = utmOrigin, w = simulateFloat32Jitter
   screenAndLod: vec4f,       // 84..87:  x = width, y = height, z = projScaleY, w = lodDensity
-  flags0: vec4u,             // 88..91:  x = colorMode, y = edlEnabled, z = lodEnabled, w = holeFillEnabled
+  flags0: vec4u,             // 88..91:  x = colorMode | (frameTag<<16), y = edlEnabled, z = lodEnabled, w = holeFillEnabled
   flags1: vec4u,             // 92..95:  x = sliceEnabled, y = sliceAxis, z = totalBatches, w = hasActivePlane
   sliceAndEdl: vec4f,        // 96..99:  x = slicePos, y = sliceHalfThick, z = edlStrength, w = hasPlo (1.0 or 0.0)
   planeOriginAndTol: vec4f,  // 100..103: xyz = plane.origin, w = toleranceM (0.06)
@@ -189,11 +211,11 @@ fn unpackAsprs(an: u32) -> u32 {
   return cls3ToAsprs((an >> 29u) & 7u);
 }
 
-// Decode 10-bit coarse (Phi only -> 4 B/pt) or 20-bit fine (Phi + Plo -> 8 B/pt, ~8 µm precision)
+// Unbiased 10-bit coarse decode: cell-center (q10 + 0.5)/1024 matches >>10 truncation with half-cell max error!
 fn decodePosCoarse(origin: vec3f, extent: vec3f, phi: u32) -> vec3f {
-  let qx = f32(phi & 1023u) * (1.0 / 1023.0);
-  let qy = f32((phi >> 10u) & 1023u) * (1.0 / 1023.0);
-  let qz = f32((phi >> 20u) & 1023u) * (1.0 / 1023.0);
+  let qx = (f32(phi & 1023u) + 0.5) * (1.0 / 1024.0);
+  let qy = (f32((phi >> 10u) & 1023u) + 0.5) * (1.0 / 1024.0);
+  let qz = (f32((phi >> 20u) & 1023u) + 0.5) * (1.0 / 1024.0);
   return origin + vec3f(qx, qy, qz) * extent;
 }
 
@@ -295,7 +317,7 @@ fn shadePointColor(
   let matId = unpackMatId(an);
   let uplight = f32(uplightBits & 3u) / 3.0;
   let intensity = clamp(dot(baseRgb, vec3f(0.299, 0.587, 0.114)) * 1.15 + uplight * 0.18, 0.08, 1.0);
-  let mode = u.flags0.x;
+  let mode = u.flags0.x & 15u;
 
   // Mode 2: RANSAC Plane Deviation Heatmap (±60 mm vivid band, muted architectural context beyond ±0.55 m)
   if (mode == 2u) {
@@ -371,25 +393,9 @@ fn shadePointColor(
 `;
 
 // =============================================================================
-// 1. ONE-TIME GPU POINT CLOUD GENERATOR (8 B/pt or 12 B/pt up to 2.0B points!)
+// 1. SHARED ARCHITECTURAL PRIMITIVE SAMPLER + RESIDENT & VIRTUAL PAGE GENERATORS
 // =============================================================================
-export const GENERATE_WGSL = /* wgsl */ `
-${COMMON_WGSL}
-
-struct GenParams {
-  firstBatch: u32,
-  batchCount: u32,
-  hasPlo: u32,
-  pad: u32,
-};
-
-@group(0) @binding(0) var<uniform> gp: GenParams;
-@group(0) @binding(1) var<storage, read> batches: array<BatchHeader>;
-@group(0) @binding(2) var<storage, read> prims: array<PrimRecord>;
-@group(0) @binding(3) var<storage, read_write> outPhi: array<u32>;
-@group(0) @binding(4) var<storage, read_write> outPlo: array<u32>;
-@group(0) @binding(5) var<storage, read_write> outAN: array<u32>;
-
+const PRIMITIVE_SAMPLER_WGSL = /* wgsl */ `
 fn r3Sequence(idx: u32, seed: u32) -> vec3f {
   let fi = f32(idx + 1u);
   let s0 = hashF(seed * 73856093u + 19349663u);
@@ -713,6 +719,25 @@ fn samplePrimitive(pr: PrimRecord, u: vec3f, jitter: vec3f) -> GenPoint {
   g.rgb = vec3f(0.82, 0.72, 0.57); g.uplight = 1u;
   return g;
 }
+`;
+
+export const GENERATE_WGSL = /* wgsl */ `
+${COMMON_WGSL}
+${PRIMITIVE_SAMPLER_WGSL}
+
+struct GenParams {
+  firstBatch: u32,
+  batchCount: u32,
+  hasPlo: u32,
+  pad: u32,
+};
+
+@group(0) @binding(0) var<uniform> gp: GenParams;
+@group(0) @binding(1) var<storage, read> batches: array<BatchHeader>;
+@group(0) @binding(2) var<storage, read> prims: array<PrimRecord>;
+@group(0) @binding(3) var<storage, read_write> outPhi: array<u32>;
+@group(0) @binding(4) var<storage, read_write> outPlo: array<u32>;
+@group(0) @binding(5) var<storage, read_write> outAN: array<u32>;
 
 @compute @workgroup_size(256)
 fn generateBatches(
@@ -724,16 +749,15 @@ fn generateBatches(
 
   let batchIdx = gp.firstBatch + localBatch;
   let bh = batches[batchIdx];
-  let origin = bh.originAndStart.xyz;
-  let extent = bh.extentAndCount.xyz;
-  let startInShard = bitcast<u32>(bh.originAndStart.w);
-  let count = bitcast<u32>(bh.extentAndCount.w);
-  let subIdx = (bh.info.y >> 8u) & 4095u;
-  let subCnt = max(1u, (bh.info.y >> 20u) & 4095u);
-  let primIdx = bh.info.w;
+  let origin = bh.origin;
+  let extent = bh.extent;
+  let startInShard = bh.startInShard;
+  let count = bh.count;
+  let subIdx = bh.subMeta & 65535u;
+  let subCnt = max(1u, bh.subMeta >> 16u);
+  let tiledX = (bh.typeFlags & 0x10000u) != 0u;
+  let primIdx = bh.primIndex;
   let pr = prims[primIdx];
-  let ptType = pr.info.x;
-  let tiledX = subCnt > 1u && (ptType == 0u || ptType == 1u || ptType == 2u || (ptType == 10u && pr.p1.z < 0.5));
 
   for (var i = lid.x; i < count; i += 256u) {
     var u = r3Sequence(i, batchIdx * 9973u + primIdx * 31u + 7u);
@@ -766,10 +790,83 @@ fn generateBatches(
 }
 `;
 
+// On-demand GPU materializer for 5.0B Virtual Octree LRU pages (0 PCIe upload traffic!)
+export const GEN_VIRTUAL_PAGES_WGSL = /* wgsl */ `
+${COMMON_WGSL}
+${PRIMITIVE_SAMPLER_WGSL}
+
+struct GenVirtParams {
+  jobCount: u32,
+  hasPlo: u32,
+  pad0: u32,
+  pad1: u32,
+};
+
+@group(0) @binding(0) var<uniform> vp: GenVirtParams;
+@group(0) @binding(1) var<storage, read> jobs: array<vec4u>; // x = nodeIdx, y = slotIdx, z = localSlot, w = 0
+@group(0) @binding(2) var<storage, read> nodes: array<VirtualNode>;
+@group(0) @binding(3) var<storage, read> prims: array<PrimRecord>;
+@group(0) @binding(4) var<storage, read_write> outPhi: array<u32>;
+@group(0) @binding(5) var<storage, read_write> outPlo: array<u32>;
+@group(0) @binding(6) var<storage, read_write> outAN: array<u32>;
+
+@compute @workgroup_size(256)
+fn generateVirtualPages(
+  @builtin(workgroup_id) wg: vec3u,
+  @builtin(local_invocation_id) lid: vec3u,
+) {
+  if (wg.x >= vp.jobCount) { return; }
+  let job = jobs[wg.x];
+  let nodeIdx = job.x;
+  let localSlot = job.z;
+  let nd = nodes[nodeIdx];
+  let origin = nd.origin;
+  let extent = nd.extent;
+  let count = nd.count;
+  let primIdx = nd.primAndLevel & 65535u;
+  let pr = prims[primIdx];
+
+  let u0 = f32(nd.uvU & 65535u) * (1.0 / 65535.0);
+  let u1 = f32(nd.uvU >> 16u) * (1.0 / 65535.0);
+  let v0 = f32(nd.uvV & 65535u) * (1.0 / 65535.0);
+  let v1 = f32(nd.uvV >> 16u) * (1.0 / 65535.0);
+  let startInArena = localSlot * 8192u;
+  let seed = nodeIdx * 9973u + primIdx * 31u + 13u;
+
+  for (var i = lid.x; i < count; i += 256u) {
+    var u = r3Sequence(i, seed);
+    u.x = mix(u0, u1, u.x);
+    u.y = mix(v0, v1, u.y);
+    let j = vec3f(
+      hashF((nodeIdx * 8191u) ^ (i * 3u + 1u)),
+      hashF((nodeIdx * 8191u) ^ (i * 3u + 2u)),
+      hashF((nodeIdx * 8191u) ^ (i * 3u + 3u)),
+    );
+    let pt = samplePrimitive(pr, u, j);
+
+    let rel = clamp((pt.pos - origin) / max(extent, vec3f(1e-4)), vec3f(0.0), vec3f(1.0));
+    let qx = u32(round(rel.x * 1048575.0));
+    let qy = u32(round(rel.y * 1048575.0));
+    let qz = u32(round(rel.z * 1048575.0));
+
+    let phi = ((qx >> 10u) & 1023u) | (((qy >> 10u) & 1023u) << 10u) | (((qz >> 10u) & 1023u) << 20u) | ((pt.uplight & 3u) << 30u);
+    let an = packAN(pt.rgb, pt.norm, pt.mat, pt.cls);
+
+    let outIdx = startInArena + i;
+    outPhi[outIdx] = phi;
+    outAN[outIdx] = an;
+    if (vp.hasPlo != 0u) {
+      let plo = (qx & 1023u) | ((qy & 1023u) << 10u) | ((qz & 1023u) << 20u);
+      outPlo[outIdx] = plo;
+    }
+  }
+}
+`;
+
 // =============================================================================
-// 2. 2-LEVEL CONSERVATIVE MIN HI-Z DEPTH PYRAMID (4x4 -> 16x16, <0.08 ms!)
+// 2. MERGED SINGLE-BUFFER 2-LEVEL CONSERVATIVE MIN HI-Z PYRAMID (4x4 -> 16x16)
 // =============================================================================
-export const HIZ_WGSL = /* wgsl */ `
+export const HIZ_DOWN0_WGSL = /* wgsl */ `
 struct HizParams {
   srcW: u32,
   srcH: u32,
@@ -779,12 +876,10 @@ struct HizParams {
 
 @group(0) @binding(0) var<uniform> hp: HizParams;
 @group(0) @binding(1) var<storage, read> srcDepth: array<u32>;
-@group(0) @binding(2) var<storage, read_write> dstDepth: array<u32>;
+@group(0) @binding(2) var<storage, read_write> hizBuf: array<u32>;
 
-// Inverted depth: 0u = far/sky, larger = closer.
-// Conservative occluder across a 4x4 tile is the MINIMUM depth (furthest pixel in the tile).
 @compute @workgroup_size(8, 8)
-fn hizDownsample(@builtin(global_invocation_id) gid: vec3u) {
+fn hizDown0(@builtin(global_invocation_id) gid: vec3u) {
   if (gid.x >= hp.dstW || gid.y >= hp.dstH) { return; }
   let bx = gid.x * 4u;
   let by = gid.y * 4u;
@@ -797,12 +892,118 @@ fn hizDownsample(@builtin(global_invocation_id) gid: vec3u) {
       minZ = min(minZ, srcDepth[row + sx]);
     }
   }
-  dstDepth[gid.y * hp.dstW + gid.x] = minZ;
+  hizBuf[gid.y * hp.dstW + gid.x] = minZ;
+}
+`;
+
+export const HIZ_DOWN1_WGSL = /* wgsl */ `
+struct HizParams1 {
+  srcW: u32,
+  srcH: u32,
+  dstW: u32,
+  dstH: u32,
+  dstOffset: u32,
+  pad0: u32,
+  pad1: u32,
+  pad2: u32,
+};
+
+@group(0) @binding(0) var<uniform> hp: HizParams1;
+@group(0) @binding(1) var<storage, read_write> hizBuf: array<u32>;
+
+@compute @workgroup_size(8, 8)
+fn hizDown1(@builtin(global_invocation_id) gid: vec3u) {
+  if (gid.x >= hp.dstW || gid.y >= hp.dstH) { return; }
+  let bx = gid.x * 4u;
+  let by = gid.y * 4u;
+  var minZ = 0xffffffffu;
+  for (var dy = 0u; dy < 4u; dy++) {
+    let sy = min(by + dy, hp.srcH - 1u);
+    let row = sy * hp.srcW;
+    for (var dx = 0u; dx < 4u; dx++) {
+      let sx = min(bx + dx, hp.srcW - 1u);
+      minZ = min(minZ, hizBuf[row + sx]);
+    }
+  }
+  hizBuf[hp.dstOffset + gid.y * hp.dstW + gid.x] = minZ;
+}
+`;
+
+const HIZ_TEST_FN_WGSL = /* wgsl */ `
+fn isAabbHizOccluded(bMin: vec3f, bMax: vec3f, vpMat: mat4x4f, camEye: vec3f) -> bool {
+  let W = u.screenAndLod.x;
+  let H = u.screenAndLod.y;
+  var minX = W;
+  var maxX = 0.0;
+  var minY = H;
+  var maxY = 0.0;
+  var closestZ = 0.0;
+  var allInFront = true;
+
+  for (var c = 0u; c < 8u; c++) {
+    let corner = vec3f(
+      select(bMin.x, bMax.x, (c & 1u) != 0u),
+      select(bMin.y, bMax.y, (c & 2u) != 0u),
+      select(bMin.z, bMax.z, (c & 4u) != 0u),
+    );
+    let clip = vpMat * vec4f(corner - camEye, 1.0);
+    if (clip.w <= 0.25) {
+      allInFront = false;
+      break;
+    }
+    let invW = 1.0 / clip.w;
+    let ndc = clip.xyz * invW;
+    let sx = (ndc.x * 0.5 + 0.5) * W;
+    let sy = (0.5 - ndc.y * 0.5) * H;
+    minX = min(minX, sx);
+    maxX = max(maxX, sx);
+    minY = min(minY, sy);
+    maxY = max(maxY, sy);
+    closestZ = max(closestZ, 1.0 - clamp(ndc.z, 0.0, 1.0));
+  }
+
+  if (!allInFront || minX < 0.0 || maxX >= W || minY < 0.0 || maxY >= H) {
+    return false;
+  }
+  let cx0 = u32(clamp(floor(minX), 0.0, W - 1.0));
+  let cx1 = u32(clamp(floor(maxX), 0.0, W - 1.0));
+  let cy0 = u32(clamp(floor(minY), 0.0, H - 1.0));
+  let cy1 = u32(clamp(floor(maxY), 0.0, H - 1.0));
+  let zKey = bitcast<u32>(closestZ);
+
+  let span = max(cx1 - cx0, cy1 - cy0);
+  var occluderZ = 0xffffffffu;
+  if (span <= 16u) {
+    let tx0 = min(cx0 >> 2u, u.hizDims.x - 1u);
+    let tx1 = min(cx1 >> 2u, u.hizDims.x - 1u);
+    let ty0 = min(cy0 >> 2u, u.hizDims.y - 1u);
+    let ty1 = min(cy1 >> 2u, u.hizDims.y - 1u);
+    for (var ty = ty0; ty <= ty1; ty++) {
+      for (var tx = tx0; tx <= tx1; tx++) {
+        occluderZ = min(occluderZ, hizBuf[ty * u.hizDims.x + tx]);
+      }
+    }
+  } else if (span <= 80u) {
+    let l2Off = u.hizDims.x * u.hizDims.y;
+    let tx0 = min(cx0 >> 4u, u.hizDims.z - 1u);
+    let tx1 = min(cx1 >> 4u, u.hizDims.z - 1u);
+    let ty0 = min(cy0 >> 4u, u.hizDims.w - 1u);
+    let ty1 = min(cy1 >> 4u, u.hizDims.w - 1u);
+    for (var ty = ty0; ty <= ty1; ty++) {
+      for (var tx = tx0; tx <= tx1; tx++) {
+        occluderZ = min(occluderZ, hizBuf[l2Off + ty * u.hizDims.z + tx]);
+      }
+    }
+  } else {
+    return false;
+  }
+
+  return occluderZ > 64u && (zKey + 64u) < occluderZ;
 }
 `;
 
 // =============================================================================
-// 3. GPU BATCH CULLING: 6-PLANE FRUSTUM + SLICE + HI-Z OCCLUSION + R3 PREFIX LOD
+// 3. RESIDENT BATCH CULLING (Phase 1 of 2-Phase Hi-Z + Sub-Batch Untiled LOD!)
 // =============================================================================
 export const CULL_WGSL = /* wgsl */ `
 ${COMMON_WGSL}
@@ -816,7 +1017,7 @@ struct ShardRange {
 
 struct CullCounters {
   visibleBatches: atomic<u32>,
-  drawnPoints: atomic<u32>,
+  drawnPointsDiv64: atomic<u32>, // scaled /64 -> handles up to 274 BILLION drawn points without u32 overflow!
   farBatches: atomic<u32>,
   nearBatches: atomic<u32>,
   hizCulledBatches: atomic<u32>,
@@ -828,11 +1029,14 @@ struct CullCounters {
 @group(0) @binding(0) var<uniform> u: FrameUniforms;
 @group(0) @binding(1) var<uniform> sr: ShardRange;
 @group(0) @binding(2) var<storage, read> batches: array<BatchHeader>;
-@group(0) @binding(3) var<storage, read> hizL1: array<u32>;
-@group(0) @binding(4) var<storage, read> hizL2: array<u32>;
-@group(0) @binding(5) var<storage, read_write> visList: array<VisBatch>;
-@group(0) @binding(6) var<storage, read_write> indirectArgs: array<atomic<u32>>;
-@group(0) @binding(7) var<storage, read_write> counters: CullCounters;
+@group(0) @binding(3) var<storage, read> hizBuf: array<u32>;
+@group(0) @binding(4) var<storage, read_write> visList: array<VisBatch>;
+@group(0) @binding(5) var<storage, read_write> indirectArgs: array<atomic<u32>>;
+@group(0) @binding(6) var<storage, read_write> occList: array<VisBatch>;
+@group(0) @binding(7) var<storage, read_write> occIndirect: array<atomic<u32>>;
+@group(0) @binding(8) var<storage, read_write> counters: CullCounters;
+
+${HIZ_TEST_FN_WGSL}
 
 @compute @workgroup_size(256)
 fn cullBatches(@builtin(global_invocation_id) gid: vec3u) {
@@ -841,10 +1045,10 @@ fn cullBatches(@builtin(global_invocation_id) gid: vec3u) {
 
   let batchIdx = sr.firstBatch + localB;
   let bh = batches[batchIdx];
-  let bMin = bh.originAndStart.xyz;
-  let bExt = bh.extentAndCount.xyz;
+  let bMin = bh.origin;
+  let bExt = bh.extent;
   let bMax = bMin + bExt;
-  let maxCount = bitcast<u32>(bh.extentAndCount.w);
+  let maxCount = bh.count;
 
   // 1. Cross-section slice AABB reject
   if (u.flags1.x != 0u) {
@@ -873,80 +1077,7 @@ fn cullBatches(@builtin(global_invocation_id) gid: vec3u) {
     }
   }
 
-  // 4. Conservative 2-Level Hi-Z Occlusion Culling (reprojected via previous frame VP!)
-  if (u.prevCamAndHiz.w > 0.5) {
-    let W = u.screenAndLod.x;
-    let H = u.screenAndLod.y;
-    var minX = W;
-    var maxX = 0.0;
-    var minY = H;
-    var maxY = 0.0;
-    var closestZ = 0.0; // inverted depth: larger = closer!
-    var allInFront = true;
-
-    for (var c = 0u; c < 8u; c++) {
-      let corner = vec3f(
-        select(bMin.x, bMax.x, (c & 1u) != 0u),
-        select(bMin.y, bMax.y, (c & 2u) != 0u),
-        select(bMin.z, bMax.z, (c & 4u) != 0u),
-      );
-      let clip = u.prevViewProj * vec4f(corner - u.prevCamAndHiz.xyz, 1.0);
-      if (clip.w <= 0.25) {
-        allInFront = false;
-        break;
-      }
-      let invW = 1.0 / clip.w;
-      let ndc = clip.xyz * invW;
-      let sx = (ndc.x * 0.5 + 0.5) * W;
-      let sy = (0.5 - ndc.y * 0.5) * H;
-      minX = min(minX, sx);
-      maxX = max(maxX, sx);
-      minY = min(minY, sy);
-      maxY = max(maxY, sy);
-      closestZ = max(closestZ, 1.0 - clamp(ndc.z, 0.0, 1.0));
-    }
-
-    if (allInFront && minX >= 0.0 && maxX < W && minY >= 0.0 && maxY < H) {
-      let cx0 = u32(clamp(floor(minX), 0.0, W - 1.0));
-      let cx1 = u32(clamp(floor(maxX), 0.0, W - 1.0));
-      let cy0 = u32(clamp(floor(minY), 0.0, H - 1.0));
-      let cy1 = u32(clamp(floor(maxY), 0.0, H - 1.0));
-      let zKey = bitcast<u32>(closestZ);
-
-      let span = max(cx1 - cx0, cy1 - cy0);
-      var occluderZ = 0xffffffffu;
-      if (span <= 16u) {
-        let tx0 = min(cx0 >> 2u, u.hizDims.x - 1u);
-        let tx1 = min(cx1 >> 2u, u.hizDims.x - 1u);
-        let ty0 = min(cy0 >> 2u, u.hizDims.y - 1u);
-        let ty1 = min(cy1 >> 2u, u.hizDims.y - 1u);
-        for (var ty = ty0; ty <= ty1; ty++) {
-          for (var tx = tx0; tx <= tx1; tx++) {
-            occluderZ = min(occluderZ, hizL1[ty * u.hizDims.x + tx]);
-          }
-        }
-      } else if (span <= 80u) {
-        let tx0 = min(cx0 >> 4u, u.hizDims.z - 1u);
-        let tx1 = min(cx1 >> 4u, u.hizDims.z - 1u);
-        let ty0 = min(cy0 >> 4u, u.hizDims.w - 1u);
-        let ty1 = min(cy1 >> 4u, u.hizDims.w - 1u);
-        for (var ty = ty0; ty <= ty1; ty++) {
-          for (var tx = tx0; tx <= tx1; tx++) {
-            occluderZ = min(occluderZ, hizL2[ty * u.hizDims.z + tx]);
-          }
-        }
-      } else {
-        occluderZ = 0u; // Huge near batch -> never Hi-Z cull
-      }
-
-      if (occluderZ > 64u && (zKey + 64u) < occluderZ) {
-        atomicAdd(&counters.hizCulledBatches, 1u);
-        return;
-      }
-    }
-  }
-
-  // 5. Adaptive R3 Prefix LOD + Adaptive Precision (4B Phi far vs 8B Phi+Plo near)
+  // 4. Adaptive R3 Prefix LOD + Untiled Sub-Batch Consolidation (eliminates sub-batch overdraw!)
   let center = bMin + bExt * 0.5;
   let radius = length(bExt) * 0.5;
   let dist = max(0.5, length(center - u.camPosAndTime.xyz) - radius * 0.65);
@@ -954,41 +1085,267 @@ fn cullBatches(@builtin(global_invocation_id) gid: vec3u) {
   let screenDiamPx = (radius * 2.0 / dist) * projScale;
   let pixelWorldSize = dist / max(projScale, 1.0);
 
+  let tiledX = (bh.typeFlags & 0x10000u) != 0u;
+  let subIdx = bh.subMeta & 65535u;
+  let subCnt = max(1u, bh.subMeta >> 16u);
+
   var drawCount = maxCount;
   if (u.flags0.z != 0u) {
-    let targetPts = u32(clamp(screenDiamPx * screenDiamPx * u.screenAndLod.w * 0.055 + 96.0, 96.0, f32(maxCount)));
-    drawCount = min(maxCount, (targetPts + 63u) & ~63u);
+    if (!tiledX && subCnt > 1u) {
+      // Untiled sub-batches share the full primitive box: allocate total budget once across subIdx 0..K-1 and cull the rest!
+      let primMax = f32(maxCount) * f32(subCnt);
+      let primTarget = u32(clamp(screenDiamPx * screenDiamPx * u.screenAndLod.w * 0.28 + 384.0, 384.0, primMax));
+      let startPt = subIdx * maxCount;
+      if (startPt >= primTarget) { return; }
+      let rem = min(maxCount, primTarget - startPt);
+      drawCount = min(maxCount, (rem + 63u) & ~63u);
+    } else {
+      let targetPts = u32(clamp(screenDiamPx * screenDiamPx * u.screenAndLod.w * 0.095 + 192.0, 192.0, f32(maxCount)));
+      drawCount = min(maxCount, (targetPts + 63u) & ~63u);
+    }
   }
 
-  let coarseStep = max(bExt.x, max(bExt.y, bExt.z)) / 1023.0;
+  let coarseStep = max(bExt.x, max(bExt.y, bExt.z)) / 1024.0;
   let usePlo = (u.sliceAndEdl.w > 0.5) && (coarseStep > pixelWorldSize * 0.45);
-  let spacing = bitcast<f32>(bh.info.x);
-  let nearSplat = (spacing > pixelWorldSize * 1.15) && (dist < 28.0);
+  let effSpacing = bh.spacing * sqrt(f32(maxCount) / max(f32(drawCount), 1.0));
+  let nearSplat = effSpacing > pixelWorldSize * 1.15;
 
   var flags = 0u;
   if (usePlo) { flags |= 1u; }
   if (nearSplat) { flags |= 2u; }
 
+  // 5. Phase-1 Temporal Hi-Z test: tentatively rejected batches go to occList for Phase-2 current-frame re-test!
+  if (u.prevCamAndHiz.w > 0.5 && isAabbHizOccluded(bMin, bMax, u.prevViewProj, u.prevCamAndHiz.xyz)) {
+    let oSlot = atomicAdd(&occIndirect[3], 1u);
+    occList[oSlot] = VisBatch(batchIdx, drawCount, flags, 0u);
+    atomicMax(&occIndirect[0], (oSlot >> 8u) + 1u);
+    return;
+  }
+
   let slot = atomicAdd(&indirectArgs[0], 1u);
   visList[slot] = VisBatch(batchIdx, drawCount, flags, 0u);
 
   atomicAdd(&counters.visibleBatches, 1u);
-  atomicAdd(&counters.drawnPoints, drawCount);
+  atomicAdd(&counters.drawnPointsDiv64, (drawCount + 63u) >> 6u);
   if (usePlo) { atomicAdd(&counters.nearBatches, 1u); }
   else { atomicAdd(&counters.farBatches, 1u); }
 }
 `;
 
 // =============================================================================
-// 4. INDIRECT COMPUTE DEPTH RASTERIZER (Optional `enable subgroups;` Coalescing!)
+// 3B. PHASE-2 CURRENT-FRAME HI-Z RETEST (100% Conservative, Zero Orbit Popping!)
+// =============================================================================
+export const RETEST_HIZ_WGSL = /* wgsl */ `
+${COMMON_WGSL}
+
+struct CullCounters {
+  visibleBatches: atomic<u32>,
+  drawnPointsDiv64: atomic<u32>,
+  farBatches: atomic<u32>,
+  nearBatches: atomic<u32>,
+  hizCulledBatches: atomic<u32>,
+  pad0: u32,
+  pad1: u32,
+  pad2: u32,
+};
+
+@group(0) @binding(0) var<uniform> u: FrameUniforms;
+@group(0) @binding(1) var<storage, read> batches: array<BatchHeader>;
+@group(0) @binding(2) var<storage, read> occList: array<VisBatch>;
+@group(0) @binding(3) var<storage, read> occIndirect: array<u32>;
+@group(0) @binding(4) var<storage, read> hizBuf: array<u32>;
+@group(0) @binding(5) var<storage, read_write> visListB: array<VisBatch>;
+@group(0) @binding(6) var<storage, read_write> indirectArgsB: array<atomic<u32>>;
+@group(0) @binding(7) var<storage, read_write> counters: CullCounters;
+
+${HIZ_TEST_FN_WGSL}
+
+@compute @workgroup_size(256)
+fn retestHiZ(@builtin(global_invocation_id) gid: vec3u) {
+  let occCount = occIndirect[3];
+  if (gid.x >= occCount) { return; }
+
+  let vb = occList[gid.x];
+  let bh = batches[vb.batchIdx];
+  let bMin = bh.origin;
+  let bMax = bMin + bh.extent;
+
+  // Test against CURRENT-FRAME viewProj + CURRENT-FRAME Hi-Z pyramid!
+  if (isAabbHizOccluded(bMin, bMax, u.viewProj, u.camPosAndTime.xyz)) {
+    atomicAdd(&counters.hizCulledBatches, 1u);
+    return;
+  }
+
+  // Disoccluded this frame -> emit into Pass-B rasterization list!
+  let slot = atomicAdd(&indirectArgsB[0], 1u);
+  visListB[slot] = VisBatch(vb.batchIdx, vb.drawCount, vb.flags, 0u);
+  atomicAdd(&counters.visibleBatches, 1u);
+  atomicAdd(&counters.drawnPointsDiv64, (vb.drawCount + 63u) >> 6u);
+  if ((vb.flags & 1u) != 0u) { atomicAdd(&counters.nearBatches, 1u); }
+  else { atomicAdd(&counters.farBatches, 1u); }
+}
+`;
+
+// =============================================================================
+// 3C. 5.0B VIRTUAL OCTREE FLAT HLOD CULLER + GPU REQUEST RING + LRU TOUCH BITSET
+// =============================================================================
+export const CULL_VIRTUAL_WGSL = /* wgsl */ `
+${COMMON_WGSL}
+
+struct VirtCullParams {
+  nodeCount: u32,
+  maxReqs: u32,
+  arenaVisStride: u32, // 16384 VisBatch entries per arena inside visListAll
+  tauBits: u32,        // bitcast<u32>(tauPx), e.g. 1.55 px
+};
+
+@group(0) @binding(0) var<uniform> u: FrameUniforms;
+@group(0) @binding(1) var<uniform> vp: VirtCullParams;
+@group(0) @binding(2) var<storage, read> nodes: array<VirtualNode>;
+@group(0) @binding(3) var<storage, read> pageTable: array<u32>;
+@group(0) @binding(4) var<storage, read> hizBuf: array<u32>;
+@group(0) @binding(5) var<storage, read_write> visListAll: array<VisBatch>;
+// Layout of allIndirectAndCounters:
+//   [0..63]: 16 arenas x 4 u32 indirect args (x=atomicCount, y=1, z=1, w=0)
+//   [64]: visibleBatches, [65]: drawnPointsDiv64, [66]: farBatches, [67]: nearBatches,
+//   [68]: hizCulledBatches, [69]: reqCount
+@group(0) @binding(6) var<storage, read_write> allIndirectAndCounters: array<atomic<u32>>;
+@group(0) @binding(7) var<storage, read_write> reqRing: array<u32>; // pairs: [nodeIdx, prioU32]
+@group(0) @binding(8) var<storage, read_write> touchBits: array<atomic<u32>>;
+
+${HIZ_TEST_FN_WGSL}
+
+fn nodeWantRefine(nd: VirtualNode, camPos: vec3f, projScale: f32, tau: f32) -> bool {
+  if (nd.childCount == 0u) { return false; }
+  let center = nd.origin + nd.extent * 0.5;
+  let radius = length(nd.extent) * 0.5;
+  let dist = max(0.5, length(center - camPos) - radius * 0.65);
+  let pixelWorldSize = dist / max(projScale, 1.0);
+  return nd.spacing > pixelWorldSize * tau;
+}
+
+@compute @workgroup_size(256)
+fn cullVirtualNodes(@builtin(global_invocation_id) gid: vec3u) {
+  let nodeIdx = gid.x;
+  if (nodeIdx >= vp.nodeCount) { return; }
+
+  let nd = nodes[nodeIdx];
+  let bMin = nd.origin;
+  let bExt = nd.extent;
+  let bMax = bMin + bExt;
+
+  // 1. Slice & Clip reject
+  if (u.flags1.x != 0u) {
+    let sMin = u.sliceAndEdl.x - u.sliceAndEdl.y;
+    let sMax = u.sliceAndEdl.x + u.sliceAndEdl.y;
+    if (u.flags1.y == 0u) {
+      if (bMax.x < sMin || bMin.x > sMax) { return; }
+    } else {
+      if (bMax.y < sMin || bMin.y > sMax) { return; }
+    }
+  }
+  if (u.clipMin.w > 0.5) {
+    if (any(bMax < u.clipMin.xyz) || any(bMin > u.clipMax.xyz)) { return; }
+  }
+
+  // 2. 6-plane frustum reject
+  for (var p = 0; p < 6; p++) {
+    let pl = u.frustum[p];
+    let px = select(bMin.x, bMax.x, pl.x >= 0.0);
+    let py = select(bMin.y, bMax.y, pl.y >= 0.0);
+    let pz = select(bMin.z, bMax.z, pl.z >= 0.0);
+    if (pl.x * px + pl.y * py + pl.z * pz + pl.w < 0.0) { return; }
+  }
+
+  // 3. Bit-exact Flat HLOD Cut Selection without Traversal:
+  //    child's parentWantRefine evaluates the EXACT same function on nodes[nd.parentIdx]
+  //    as the parent's selfWantRefine -> mathematically impossible to crack or double-draw!
+  let camPos = u.camPosAndTime.xyz;
+  let projScale = u.screenAndLod.z;
+  let level = (nd.primAndLevel >> 16u) & 255u;
+  let tau = select(bitcast<f32>(vp.tauBits), bitcast<f32>(vp.tauBits) * 0.50, u.flags0.z == 0u);
+
+  let parentWantRefine = (level == 0u) || nodeWantRefine(nodes[nd.parentIdx], camPos, projScale, tau);
+  if (!parentWantRefine) { return; }
+
+  let ptEntry = pageTable[nodeIdx];
+  let isResident = (ptEntry & 0x40000000u) != 0u;
+  if (!isResident) { return; } // Parent is guaranteed resident and handles drawing + requesting us!
+
+  let slotIdx = ptEntry & 0x00ffffffu;
+  let allKidsRes = (ptEntry & 0x80000000u) != 0u;
+
+  // Touch slot in 16 KB LRU bitset (even if interior/occluded, keep active branch warm!)
+  atomicOr(&touchBits[slotIdx >> 5u], 1u << (slotIdx & 31u));
+
+  let center = bMin + bExt * 0.5;
+  let radius = length(bExt) * 0.5;
+  let dist = max(0.5, length(center - camPos) - radius * 0.65);
+  let pixelWorldSize = dist / max(projScale, 1.0);
+
+  let selfWantRefine = nodeWantRefine(nd, camPos, projScale, tau);
+  if (selfWantRefine && allKidsRes) {
+    return; // All children are resident and pass parentWantRefine bit-identically!
+  }
+
+  if (selfWantRefine && !allKidsRes) {
+    // Emit missing children into request ring with SSE priority!
+    let sse = nd.spacing / max(pixelWorldSize, 1e-5);
+    let prioU = bitcast<u32>(max(sse, 0.0));
+    for (var k = 0u; k < nd.childCount; k++) {
+      let cId = nd.childFirst + k;
+      if ((pageTable[cId] & 0x40000000u) == 0u) {
+        let rSlot = atomicAdd(&allIndirectAndCounters[69], 1u);
+        if (rSlot < vp.maxReqs) {
+          reqRing[rSlot * 2u] = cId;
+          reqRing[rSlot * 2u + 1u] = prioU;
+        }
+      }
+    }
+    // Fall through and draw OURSELVES cleanly until children materialize!
+  }
+
+  // 4. Conservative Hi-Z occlusion check
+  if (u.prevCamAndHiz.w > 0.5 && isAabbHizOccluded(bMin, bMax, u.prevViewProj, u.prevCamAndHiz.xyz)) {
+    atomicAdd(&allIndirectAndCounters[68], 1u);
+    return;
+  }
+
+  // 5. Intra-page R3 prefix LOD + dynamic nearSplat
+  let screenDiamPx = (radius * 2.0 / dist) * projScale;
+  let maxCount = nd.count;
+  var drawCount = maxCount;
+  if (u.flags0.z != 0u) {
+    let targetPts = u32(clamp(screenDiamPx * screenDiamPx * u.screenAndLod.w * 0.24 + 512.0, 512.0, f32(maxCount)));
+    drawCount = min(maxCount, (targetPts + 63u) & ~63u);
+  }
+  let effSpacing = nd.spacing * sqrt(f32(maxCount) / max(f32(drawCount), 1.0));
+  let nearSplat = effSpacing > pixelWorldSize * 1.05;
+  var flags = 0u;
+  if (nearSplat) { flags |= 2u; }
+
+  let arenaIdx = slotIdx >> 14u; // slotIdx / 16384
+  let localVis = atomicAdd(&allIndirectAndCounters[arenaIdx * 4u], 1u);
+  if (localVis < vp.arenaVisStride) {
+    visListAll[arenaIdx * vp.arenaVisStride + localVis] = VisBatch(slotIdx, drawCount, flags, 0u);
+    atomicAdd(&allIndirectAndCounters[64], 1u);
+    atomicAdd(&allIndirectAndCounters[65], (drawCount + 63u) >> 6u);
+    atomicAdd(&allIndirectAndCounters[66], 1u);
+  }
+}
+`;
+
+// =============================================================================
+// 4. INDIRECT COMPUTE DEPTH RASTERIZER (`subgroup_invocation_id` + `wgWon` flag!)
 // =============================================================================
 export function makeRasterDepthWgsl(enableSubgroups: boolean): string {
   const header = enableSubgroups ? 'enable subgroups;\n' : '';
+  const sgParam = enableSubgroups ? '  @builtin(subgroup_invocation_id) sgLane: u32,\n' : '';
   const writeDepthBody = enableSubgroups
     ? /* wgsl */ `
-    // 100% subgroup-uniform control flow: warp-coalesce 32->1 + pairwise 2->1 dedup before global L2 atomics!
+    // 100% subgroup-uniform control flow with spec-correct @builtin(subgroup_invocation_id) tie-break!
     let firstPix = subgroupBroadcastFirst(pix);
-    let allSame = subgroupAll(pix == firstPix) && (firstPix != 0xffffffffu);
+    let allSame = subgroupAll(pix == firstPix) && (firstPix != 0xffffffffu) && !nearSplat;
     let sgMaxZ = subgroupMax(zKey);
     let isElected = subgroupElect();
     let peerPix = subgroupShuffleXor(pix, 1u);
@@ -996,36 +1353,56 @@ export function makeRasterDepthWgsl(enableSubgroups: boolean): string {
 
     if (allSame) {
       if (isElected) {
-        if (sgMaxZ > atomicLoad(&depthBuf[firstPix])) {
+        let curZ = atomicLoad(&depthBuf[firstPix]);
+        if (sgMaxZ > curZ) {
           atomicMax(&depthBuf[firstPix], sgMaxZ);
+          atomicStore(&wgWon, 1u);
+        } else if (sgMaxZ == curZ) {
+          atomicStore(&wgWon, 1u);
         }
       }
     } else if (valid) {
-      let pairSkip = (peerPix == pix) && ((peerZ > zKey) || (peerZ == zKey && (lid.x & 1u) != 0u));
-      if (!pairSkip && zKey > atomicLoad(&depthBuf[pix])) {
-        atomicMax(&depthBuf[pix], zKey);
+      let pairSkip = (peerPix == pix) && ((peerZ > zKey) || (peerZ == zKey && (sgLane & 1u) != 0u));
+      if (!pairSkip) {
+        let curZ = atomicLoad(&depthBuf[pix]);
+        if (zKey > curZ) {
+          atomicMax(&depthBuf[pix], zKey);
+          atomicStore(&wgWon, 1u);
+        } else if (zKey == curZ) {
+          atomicStore(&wgWon, 1u);
+        }
       }
       if (nearSplat && px + 1u < W && py + 1u < H) {
         let p1 = pix + 1u;
-        if (zKey > atomicLoad(&depthBuf[p1])) { atomicMax(&depthBuf[p1], zKey); }
+        let c1 = atomicLoad(&depthBuf[p1]);
+        if (zKey > c1) { atomicMax(&depthBuf[p1], zKey); atomicStore(&wgWon, 1u); } else if (zKey == c1) { atomicStore(&wgWon, 1u); }
         let p2 = pix + W;
-        if (zKey > atomicLoad(&depthBuf[p2])) { atomicMax(&depthBuf[p2], zKey); }
+        let c2 = atomicLoad(&depthBuf[p2]);
+        if (zKey > c2) { atomicMax(&depthBuf[p2], zKey); atomicStore(&wgWon, 1u); } else if (zKey == c2) { atomicStore(&wgWon, 1u); }
         let p3 = pix + W + 1u;
-        if (zKey > atomicLoad(&depthBuf[p3])) { atomicMax(&depthBuf[p3], zKey); }
+        let c3 = atomicLoad(&depthBuf[p3]);
+        if (zKey > c3) { atomicMax(&depthBuf[p3], zKey); atomicStore(&wgWon, 1u); } else if (zKey == c3) { atomicStore(&wgWon, 1u); }
       }
     }`
     : /* wgsl */ `
     if (valid) {
-      if (zKey > atomicLoad(&depthBuf[pix])) {
+      let curZ = atomicLoad(&depthBuf[pix]);
+      if (zKey > curZ) {
         atomicMax(&depthBuf[pix], zKey);
+        atomicStore(&wgWon, 1u);
+      } else if (zKey == curZ) {
+        atomicStore(&wgWon, 1u);
       }
       if (nearSplat && px + 1u < W && py + 1u < H) {
         let p1 = pix + 1u;
-        if (zKey > atomicLoad(&depthBuf[p1])) { atomicMax(&depthBuf[p1], zKey); }
+        let c1 = atomicLoad(&depthBuf[p1]);
+        if (zKey > c1) { atomicMax(&depthBuf[p1], zKey); atomicStore(&wgWon, 1u); } else if (zKey == c1) { atomicStore(&wgWon, 1u); }
         let p2 = pix + W;
-        if (zKey > atomicLoad(&depthBuf[p2])) { atomicMax(&depthBuf[p2], zKey); }
+        let c2 = atomicLoad(&depthBuf[p2]);
+        if (zKey > c2) { atomicMax(&depthBuf[p2], zKey); atomicStore(&wgWon, 1u); } else if (zKey == c2) { atomicStore(&wgWon, 1u); }
         let p3 = pix + W + 1u;
-        if (zKey > atomicLoad(&depthBuf[p3])) { atomicMax(&depthBuf[p3], zKey); }
+        let c3 = atomicLoad(&depthBuf[p3]);
+        if (zKey > c3) { atomicMax(&depthBuf[p3], zKey); atomicStore(&wgWon, 1u); } else if (zKey == c3) { atomicStore(&wgWon, 1u); }
       }
     }`;
 
@@ -1034,24 +1411,35 @@ ${COMMON_WGSL}
 
 @group(0) @binding(0) var<uniform> u: FrameUniforms;
 @group(0) @binding(1) var<storage, read> batches: array<BatchHeader>;
-@group(0) @binding(2) var<storage, read> visList: array<VisBatch>;
+@group(0) @binding(2) var<storage, read_write> visList: array<VisBatch>;
 @group(0) @binding(3) var<storage, read> inPhi: array<u32>;
 @group(0) @binding(4) var<storage, read> inPlo: array<u32>;
 @group(0) @binding(5) var<storage, read_write> depthBuf: array<atomic<u32>>;
+
+var<workgroup> wgWon: atomic<u32>;
+var<workgroup> wgDrawCount: u32;
+var<workgroup> wgFlags: u32;
 
 @compute @workgroup_size(256)
 fn rasterDepth(
   @builtin(workgroup_id) wg: vec3u,
   @builtin(local_invocation_id) lid: vec3u,
-) {
+${sgParam}) {
   let vb = visList[wg.x];
+  if (lid.x == 0u) {
+    atomicStore(&wgWon, 0u);
+    wgDrawCount = vb.drawCount;
+    wgFlags = vb.flags;
+  }
+  let drawCount = workgroupUniformLoad(&wgDrawCount);
+  let flagsUniform = workgroupUniformLoad(&wgFlags);
+
   let bh = batches[vb.batchIdx];
-  let origin = bh.originAndStart.xyz;
-  let extent = bh.extentAndCount.xyz;
-  let startInShard = bitcast<u32>(bh.originAndStart.w);
-  let drawCount = vb.drawCount;
-  let usePlo = (vb.flags & 1u) != 0u;
-  let nearSplat = (vb.flags & 2u) != 0u;
+  let origin = bh.origin;
+  let extent = bh.extent;
+  let startInShard = bh.startInShard;
+  let usePlo = (flagsUniform & 1u) != 0u;
+  let nearSplat = (flagsUniform & 2u) != 0u;
 
   let W = u32(u.screenAndLod.x);
   let H = u32(u.screenAndLod.y);
@@ -1112,12 +1500,17 @@ fn rasterDepth(
     }
 ${writeDepthBody}
   }
+
+  workgroupBarrier();
+  if (lid.x == 0u && atomicLoad(&wgWon) != 0u) {
+    visList[wg.x].wonDepth = 1u;
+  }
 }
 `;
 }
 
 // =============================================================================
-// 5. INDIRECT COMPUTE VISIBILITY ID + WINNER G-BUFFER (ONLY 7 STORAGE BINDINGS!)
+// 5. INDIRECT COMPUTE VISIBILITY ID (Skips non-winning batches + 1-ULP tol + frameTag!)
 // =============================================================================
 export const RASTER_ID_WGSL = /* wgsl */ `
 ${COMMON_WGSL}
@@ -1131,20 +1524,28 @@ ${COMMON_WGSL}
 @group(0) @binding(6) var<storage, read> depthBuf: array<u32>;
 @group(0) @binding(7) var<storage, read_write> winGbuf: array<PixelHit>;
 
+fn zMatch(dbZ: u32, zKey: u32) -> bool {
+  return dbZ != 0u && (zKey + 1u >= dbZ) && (dbZ + 1u >= zKey);
+}
+
 @compute @workgroup_size(256)
 fn rasterId(
   @builtin(workgroup_id) wg: vec3u,
   @builtin(local_invocation_id) lid: vec3u,
 ) {
   let vb = visList[wg.x];
+  // Zero-cost skip for every batch that never touched a winning pixel in rasterDepth!
+  if (vb.wonDepth == 0u) { return; }
+
   let bh = batches[vb.batchIdx];
-  let origin = bh.originAndStart.xyz;
-  let extent = bh.extentAndCount.xyz;
-  let startInShard = bitcast<u32>(bh.originAndStart.w);
+  let origin = bh.origin;
+  let extent = bh.extent;
+  let startInShard = bh.startInShard;
   let drawCount = vb.drawCount;
   let usePlo = (vb.flags & 1u) != 0u;
   let nearSplat = (vb.flags & 2u) != 0u;
   let hasPloGlobal = u.sliceAndEdl.w > 0.5;
+  let frameTagShifted = u.flags0.x & 0xffff0000u;
 
   let W = u32(u.screenAndLod.x);
   let H = u32(u.screenAndLod.y);
@@ -1186,12 +1587,12 @@ fn rasterId(
     let zKey = bitcast<u32>(1.0 - ndc.z);
     let pix = py * W + px;
 
-    let hitMain = depthBuf[pix] == zKey;
+    let hitMain = zMatch(depthBuf[pix], zKey);
     var hit1 = false; var hit2 = false; var hit3 = false;
     if (nearSplat && px + 1u < W && py + 1u < H) {
-      hit1 = depthBuf[pix + 1u] == zKey;
-      hit2 = depthBuf[pix + W] == zKey;
-      hit3 = depthBuf[pix + W + 1u] == zKey;
+      hit1 = zMatch(depthBuf[pix + 1u], zKey);
+      hit2 = zMatch(depthBuf[pix + W], zKey);
+      hit3 = zMatch(depthBuf[pix + W + 1u], zKey);
     }
     if (!hitMain && !hit1 && !hit2 && !hit3) { continue; }
 
@@ -1203,7 +1604,7 @@ fn rasterId(
     let hit = PixelHit(
       ptId,
       inAN[idx],
-      (phi >> 30u) & 3u,
+      ((phi >> 30u) & 3u) | frameTagShifted,
       zKey,
       finePos.x,
       finePos.y,
@@ -1311,10 +1712,16 @@ fn evalLagoon(rayOrigin: vec3f, rayDir: vec3f, maxDist: f32, isDaylight: bool, t
   return vec4f(waterCol, 1.0);
 }
 
-fn fetchBestHit(px: i32, py: i32, W: i32, H: i32, fillEnabled: bool) -> PixelHit {
+fn fetchBestHit(px: i32, py: i32, W: i32, H: i32, fillEnabled: bool, frameTag: u32) -> PixelHit {
   let center = winGbuf[u32(py * W + px)];
-  if (center.id != 0u || !fillEnabled) { return center; }
-  var best = center;
+  let centerValid = center.id != 0u && ((center.uplight >> 16u) == frameTag);
+  if (centerValid || !fillEnabled) {
+    if (!centerValid) {
+      return PixelHit(0u, 0u, 0u, 0u, 0.0, 0.0, 0.0, 0.0);
+    }
+    return center;
+  }
+  var best = PixelHit(0u, 0u, 0u, 0u, 0.0, 0.0, 0.0, 0.0);
   var bestDepthU = 0u;
   var neighborCount = 0u;
   let offs = array<vec2i, 8>(
@@ -1325,13 +1732,13 @@ fn fetchBestHit(px: i32, py: i32, W: i32, H: i32, fillEnabled: bool) -> PixelHit
     let nx = px + offs[k].x; let ny = py + offs[k].y;
     if (nx < 0 || nx >= W || ny < 0 || ny >= H) { continue; }
     let h = winGbuf[u32(ny * W + nx)];
-    if (h.id != 0u) {
+    if (h.id != 0u && ((h.uplight >> 16u) == frameTag)) {
       neighborCount++;
       if (h.depthU > bestDepthU) { bestDepthU = h.depthU; best = h; }
     }
   }
   if (neighborCount >= 2u) { return best; }
-  return center;
+  return PixelHit(0u, 0u, 0u, 0u, 0.0, 0.0, 0.0, 0.0);
 }
 
 @fragment fn fsMain(i: VsOut) -> FsOut {
@@ -1339,13 +1746,14 @@ fn fetchBestHit(px: i32, py: i32, W: i32, H: i32, fillEnabled: bool) -> PixelHit
   let H = i32(u.screenAndLod.y);
   let px = clamp(i32(floor(i.pos.x)), 0, W - 1);
   let py = clamp(i32(floor(i.pos.y)), 0, H - 1);
+  let frameTag = (u.flags0.x >> 16u) & 65535u;
 
   let ndc = vec2f(i.uv.x * 2.0 - 1.0, 1.0 - i.uv.y * 2.0);
   let farP = u.invViewProj * vec4f(ndc, 1.0, 1.0);
   let rayDir = normalize(farP.xyz / max(farP.w, 1e-5));
-  let isDaylight = u.flags0.x == 1u;
+  let isDaylight = (u.flags0.x & 15u) == 1u;
 
-  let hit = fetchBestHit(px, py, W, H, u.flags0.w != 0u);
+  let hit = fetchBestHit(px, py, W, H, u.flags0.w != 0u, frameTag);
   let pointDist = select(1e6, hit.linDepth, hit.id != 0u);
 
   var lagoonDepth = 1.0;
@@ -1382,7 +1790,7 @@ fn fetchBestHit(px: i32, py: i32, W: i32, H: i32, fillEnabled: bool) -> PixelHit
       let nx = px + edlOffs[k].x; let ny = py + edlOffs[k].y;
       if (nx < 0 || nx >= W || ny < 0 || ny >= H) { continue; }
       let nh = winGbuf[u32(ny * W + nx)];
-      if (nh.id != 0u) {
+      if (nh.id != 0u && ((nh.uplight >> 16u) == frameTag)) {
         response += clamp(cLog - log2(max(nh.linDepth, 0.1)), 0.0, 0.16);
         samples += 1.0;
       }
@@ -1441,14 +1849,14 @@ fn buildSurfels(
 ) {
   let vb = visList[wg.x];
   let bh = batches[vb.batchIdx];
-  let origin = bh.originAndStart.xyz;
-  let extent = bh.extentAndCount.xyz;
-  let startInShard = bitcast<u32>(bh.originAndStart.w);
-  let spacing = bitcast<f32>(bh.info.x);
+  let origin = bh.origin;
+  let extent = bh.extent;
+  let startInShard = bh.startInShard;
+  let spacing = bh.spacing;
   let count = min(vb.drawCount, max(64u, vb.drawCount / max(sp.strideScale, 1u)));
   let hasPlo = u.sliceAndEdl.w > 0.5;
 
-  let densityRatio = f32(bitcast<u32>(bh.extentAndCount.w)) / max(f32(count), 1.0);
+  let densityRatio = f32(bh.count) / max(f32(count), 1.0);
   let surfelRad = clamp(spacing * sqrt(densityRatio) * 1.45, 0.035, 0.85);
 
   let sliceOn = u.flags1.x != 0u;
@@ -1600,7 +2008,7 @@ fn skyColorSplat(dir: vec3f, isDaylight: bool, t: f32) -> vec3f {
   let coord = vec2i(clamp(i32(i.pos.x), 0, i32(dims.x) - 1), clamp(i32(i.pos.y), 0, i32(dims.y) - 1));
   let acc = textureLoad(accumTex, coord, 0);
   let z = textureLoad(depthTex, coord, 0);
-  let isDaylight = u.flags0.x == 1u;
+  let isDaylight = (u.flags0.x & 15u) == 1u;
   let ndc = vec2f(i.uv.x * 2.0 - 1.0, 1.0 - i.uv.y * 2.0);
   let farP = u.invViewProj * vec4f(ndc, 1.0, 1.0);
   let rayDir = normalize(farP.xyz / max(farP.w, 1e-5));
@@ -1665,10 +2073,10 @@ fn queryPoints(
   if (wg.x >= qp.modeAndCaps.y) { return; }
   let batchIdx = candBatches[wg.x];
   let bh = batches[batchIdx];
-  let origin = bh.originAndStart.xyz;
-  let extent = bh.extentAndCount.xyz;
-  let startInShard = bitcast<u32>(bh.originAndStart.w);
-  let count = bitcast<u32>(bh.extentAndCount.w);
+  let origin = bh.origin;
+  let extent = bh.extent;
+  let startInShard = bh.startInShard;
+  let count = bh.count;
   let step = max(1u, qp.modeAndCaps.w & 65535u);
   let hasPlo = (qp.modeAndCaps.w >> 16u) != 0u;
   let mode = qp.modeAndCaps.x;

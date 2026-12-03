@@ -384,16 +384,19 @@ export function mountLidarWorkbench(opts: MountWorkbenchOptions): LidarCadWorkbe
       errorText.textContent = snap.webgpuError;
     }
 
-    // Minimal honest bottom telemetry strip
+    // Minimal honest bottom telemetry strip (distinct Virtual Octree vs Resident telemetry!)
     const gpuStr = t.gpuPassMs > 0 ? `GPU ${t.gpuPassMs.toFixed(2)} ms` : `${t.frameMs.toFixed(1)} ms`;
     const drawnStr = snap.config.renderStyle === 'surfels'
       ? `${fmtPts(t.surfelCount)} 2D surfels`
       : `${fmtPts(t.drawnPoints)} drawn (${t.lodEnabled ? 'LOD' : 'Brute'})`;
     const hizStr = t.hizEnabled && t.hizCulledBatches > 0 ? ` · Hi-Z -${t.hizCulledBatches.toLocaleString()}` : '';
     const sgStr = t.hasSubgroups ? ' · Subgroups' : '';
+    const storeHtml = t.isVirtual
+      ? `<strong>${fmtPts(t.canonicalPoints)}</strong> virtual · <strong>${fmtPts(t.totalPoints)}</strong> cached (${t.cachedPages.toLocaleString()}/${t.maxCachePages.toLocaleString()} LRU${t.pagesInPerSec > 0 ? ` · +${t.pagesInPerSec}/s` : ''})`
+      : `<strong>${fmtPts(t.totalPoints)}</strong> stored (${fmtVram(t.vramMb)} · ${t.bytesPerPoint} B/pt)`;
     telMetrics.innerHTML = `
       <span class="wb-badge-gpu">Pure WebGPU${sgStr}</span>
-      <span><strong>${fmtPts(t.totalPoints)}</strong> stored (${fmtVram(t.vramMb)} · ${t.bytesPerPoint} B/pt)</span>
+      <span>${storeHtml}</span>
       <span>· ${drawnStr}${hizStr}</span>
       <span>· <strong>${Math.round(t.fps)} FPS</strong> (${gpuStr})</span>
     `;
@@ -401,7 +404,11 @@ export function mountLidarWorkbench(opts: MountWorkbenchOptions): LidarCadWorkbe
     if (snap.hoverSnap) {
       const utm = localToUtm(snap.hoverSnap.position, snap.origin);
       const clsName = ASPRS_CLASS_LABELS[snap.hoverSnap.pointClass] ?? `Class ${snap.hoverSnap.pointClass}`;
-      telCoords.textContent = `UTM 10N · E ${utm[0].toFixed(2)} · N ${utm[1].toFixed(2)} · Z ${utm[2].toFixed(2)} m · ${clsName}`;
+      const pMm = snap.hoverSnap.precisionMm ?? 0.01;
+      const precStr = pMm < 0.1
+        ? `±${(pMm * 1000).toFixed(0)} µm`
+        : `±${pMm.toFixed(1)} mm`;
+      telCoords.textContent = `UTM 10N · E ${utm[0].toFixed(2)} · N ${utm[1].toFixed(2)} · Z ${utm[2].toFixed(2)} m · ${precStr} · ${clsName}`;
     } else {
       telCoords.textContent = snap.statusMessage;
     }

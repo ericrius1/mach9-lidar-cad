@@ -57,6 +57,7 @@ export interface SnapResult {
   pointClass: number;
   pointIntensity: number;
   deltaMm: number; // adjustment from raw noisy LiDAR return
+  precisionMm?: number; // effective quantization cell size in mm
 }
 
 export interface CadPolyline {

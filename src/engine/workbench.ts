@@ -117,9 +117,19 @@ export class LidarCadWorkbench {
     bytesPerPoint: 12,
     hasSubgroups: false,
     hizEnabled: true,
+    isVirtual: false,
+    canonicalPoints: 0,
+    cachedPages: 0,
+    maxCachePages: 0,
+    totalVirtualNodes: 0,
+    pagedInTotal: 0,
+    evictedTotal: 0,
+    pagesInPerSec: 0,
     fps: 60,
     frameMs: 16.6,
     gpuPassMs: -1,
+    rawGpuPassMs: -1,
+    passMs: { cull: 0, depth: 0, hiz: 0, retestDepth: 0, id: 0, resolve: 0 },
     lastPickMs: 0,
     totalPoints: 0,
     drawnPoints: 0,
@@ -174,7 +184,11 @@ export class LidarCadWorkbench {
 
   private async initWebGpu(profileOverride?: HardwareProfileId): Promise<void> {
     try {
-      this.renderer = await PureWebGpuRenderer.create(this.canvas);
+      this.renderer = await PureWebGpuRenderer.create(this.canvas, (lostMsg) => {
+        this.webgpuError = lostMsg;
+        this.statusMessage = lostMsg;
+        this.notify(true);
+      });
       const urlProfile = new URLSearchParams(window.location.search).get('profile') as HardwareProfileId | null;
       const chosen: HardwareProfileId =
         (urlProfile && urlProfile in HARDWARE_PROFILES ? urlProfile : null) ??
@@ -307,7 +321,13 @@ export class LidarCadWorkbench {
     this.loadingProgress = 1;
     this.loadingLabel = '';
     const ptsText = res.totalPoints >= 1e9 ? `${(res.totalPoints / 1e9).toFixed(2)}B` : `${(res.totalPoints / 1e6).toFixed(1)}M`;
-    this.statusMessage = `${ptsText} stored points (${(res.vramMb / 1024).toFixed(2)} GiB VRAM, ${prof.bytesPerPoint} B/pt, ${res.shardCount} shard${res.shardCount > 1 ? 's' : ''}) materialized on GPU in ${res.genMs.toFixed(0)} ms.`;
+    if (prof.isVirtual) {
+      this.camera.far = 1200;
+      this.statusMessage = `${ptsText} canonical 4-district HLOD octree ready in ${res.genMs.toFixed(0)} ms — streaming live into ${(res.vramMb / 1024).toFixed(2)} GiB GPU LRU cache (${res.shardCount} arenas).`;
+    } else {
+      this.camera.far = 600;
+      this.statusMessage = `${ptsText} stored points (${(res.vramMb / 1024).toFixed(2)} GiB VRAM, ${prof.bytesPerPoint} B/pt, ${res.shardCount} shard${res.shardCount > 1 ? 's' : ''}) materialized on GPU in ${res.genMs.toFixed(0)} ms.`;
+    }
     if (this.config.sliceEnabled) {
       void this.refreshCrossSectionProfile();
     }
@@ -316,6 +336,7 @@ export class LidarCadWorkbench {
 
   setRenderStyle(style: RenderStyle): void {
     this.config.renderStyle = style;
+    this.renderer?.resetTimingEma();
     this.statusMessage = style === 'surfels'
       ? '2D Gaussian Surfel mode (Zwicker/Botsch order-independent EWA splatting from the exact same GPU point store).'
       : 'Pure WebGPU Compute Point Cloud + Eye-Dome Lighting (Schütz HPG 2022 4B/8B adaptive precision).';
@@ -364,6 +385,7 @@ export class LidarCadWorkbench {
 
   setLodEnabled(enabled: boolean): void {
     this.config.lodEnabled = enabled;
+    this.renderer?.resetTimingEma();
     this.statusMessage = enabled
       ? 'Adaptive R3 Prefix LOD ON (uniform prefix subsampling proportional to screen pixel footprint).'
       : 'Brute-Force Mode (LOD OFF): rasterizing 100% of every in-frustum batch!';
@@ -372,8 +394,9 @@ export class LidarCadWorkbench {
 
   setHizEnabled(enabled: boolean): void {
     this.config.hizEnabled = enabled;
+    this.renderer?.resetTimingEma();
     this.statusMessage = enabled
-      ? '2-Level Conservative MIN Hi-Z Occlusion Culling ON (4x4 -> 16x16 pyramid).'
+      ? '2-Phase Conservative MIN Hi-Z Occlusion Culling ON (current-frame retest, zero popping).'
       : 'Hi-Z Occlusion Culling OFF (frustum + slice culling only).';
     this.notify(true);
   }
@@ -765,11 +788,12 @@ export class LidarCadWorkbench {
       rawPosition: hit.position,
       modeUsed: 'nearest',
       confidence: 0.92,
-      detail: '20-bit GPU Pick (~8 µm)',
+      detail: hit.precisionMm < 0.1 ? '20-bit GPU Pick' : `10-bit GPU Pick (±${hit.precisionMm.toFixed(1)} mm)`,
       pointIndex: hit.pointIndex,
       pointClass: hit.pointClass,
       pointIntensity: hit.pointIntensity,
       deltaMm: 0,
+      precisionMm: hit.precisionMm,
     };
     this.notify(false);
   }
@@ -779,7 +803,7 @@ export class LidarCadWorkbench {
     const hit = await this.renderer.pickAtAsync(ox, oy);
     if (!hit) return;
 
-    // Refine with GPU 20-bit neighborhood PCA snapping when enabled!
+    // Refine with GPU neighborhood PCA snapping when enabled!
     const sample = this.pcaSnapEnabled
       ? await this.renderer.queryPointsAsync('radius', hit.position, 0.45, 220)
       : null;
@@ -793,6 +817,7 @@ export class LidarCadWorkbench {
       this.doc,
       this.getActivePlane(),
     );
+    snapped.precisionMm = hit.precisionMm;
     this.hoverSnap = snapped;
 
     if (this.tool === 'inspect') {

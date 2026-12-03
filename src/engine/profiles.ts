@@ -1,4 +1,4 @@
-export type HardwareProfileId = 'lite' | 'air-m5' | 'm3-max' | 'pc-ultra' | 'pc-titan';
+export type HardwareProfileId = 'lite' | 'air-m5' | 'm3-max' | 'pc-ultra' | 'pc-titan' | 'virtual-5b';
 
 export interface HardwareProfile {
   id: HardwareProfileId;
@@ -7,8 +7,12 @@ export interface HardwareProfile {
   deviceTag: string;
   targetPoints: number;
   fallbackPoints: number;
-  /** 12 B/pt = Phi(4B) + Plo(4B) + AN(4B) (20-bit ~8 µm); 8 B/pt = Phi(4B) + AN(4B) (10-bit tight batch ~2-5 mm) */
+  /** 12 B/pt = Phi(4B) + Plo(4B) + AN(4B) (20-bit ~8 µm); 8 B/pt = Phi(4B) + AN(4B) (10-bit batch-relative) */
   bytesPerPoint: 8 | 12;
+  /** When true, streams a 5.0B canonical HLOD octree through a bounded GPU LRU VRAM page cache */
+  isVirtual?: boolean;
+  /** Maximum resident LRU cache slots (8,192 pts/slot) on flagship GPUs; scales down on smaller GPUs */
+  maxVirtualCacheSlots?: number;
   maxSurfels: number;
   estimatedVramGb: number;
   lodDensity: number;
@@ -16,7 +20,7 @@ export interface HardwareProfile {
   description: string;
 }
 
-export const BATCH_SIZE = 8192; // 1 << 13 points per batch
+export const BATCH_SIZE = 8192; // 1 << 13 points per batch / octree page
 
 export const HARDWARE_PROFILES: Record<HardwareProfileId, HardwareProfile> = {
   lite: {
@@ -87,11 +91,27 @@ export const HARDWARE_PROFILES: Record<HardwareProfileId, HardwareProfile> = {
     estimatedVramGb: 14.90,
     lodDensity: 1.85,
     highQualityLagoon: true,
-    description: '2.0 BILLION genuinely resident points (14.9 GiB VRAM, 8 B/pt compressed SoA, 244,140 batches, 15 shards) — flagship RTX 5090 stress tier.',
+    description: '2.0 BILLION genuinely resident points (14.9 GiB VRAM, 8 B/pt compressed SoA, 244,141 batches, 15 shards) — flagship RTX 5090 stress tier.',
+  },
+  'virtual-5b': {
+    id: 'virtual-5b',
+    label: 'Virtual Octree · 5.0B pts',
+    shortLabel: '5.0B Octree',
+    deviceTag: '4-District HLOD + GPU LRU Cache',
+    targetPoints: 5_000_000_000,
+    fallbackPoints: 5_000_000_000,
+    bytesPerPoint: 8,
+    isVirtual: true,
+    maxVirtualCacheSlots: 131_072, // Up to 1.07B cached points (8.0 GiB) on RTX 5090; scales down to 16M..537M on smaller GPUs
+    maxSurfels: 3_500_000,
+    estimatedVramGb: 8.00,
+    lodDensity: 1.75,
+    highQualityLagoon: true,
+    description: '5.0 BILLION canonical points across a 4-district Solarpunk Bayfront (610K HLOD octree pages) streamed through an adaptive GPU LRU VRAM page cache.',
   },
 };
 
-export const PROFILE_ORDER: HardwareProfileId[] = ['lite', 'air-m5', 'm3-max', 'pc-ultra', 'pc-titan'];
+export const PROFILE_ORDER: HardwareProfileId[] = ['lite', 'air-m5', 'm3-max', 'pc-ultra', 'pc-titan', 'virtual-5b'];
 
 export interface DetectedGpuInfo {
   vendor: string;

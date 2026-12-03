@@ -62,6 +62,15 @@ export interface RenderConfig {
   clipBox: AABB;
 }
 
+export interface GpuPassBreakdownMs {
+  cull: number;
+  depth: number;
+  hiz: number;
+  retestDepth: number;
+  id: number;
+  resolve: number;
+}
+
 export interface FrameTelemetry {
   profileId: HardwareProfileId;
   profileLabel: string;
@@ -70,9 +79,19 @@ export interface FrameTelemetry {
   bytesPerPoint: number;
   hasSubgroups: boolean;
   hizEnabled: boolean;
+  isVirtual: boolean;
+  canonicalPoints: number;
+  cachedPages: number;
+  maxCachePages: number;
+  totalVirtualNodes: number;
+  pagedInTotal: number;
+  evictedTotal: number;
+  pagesInPerSec: number;
   fps: number;
   frameMs: number;
   gpuPassMs: number;
+  rawGpuPassMs: number;
+  passMs: GpuPassBreakdownMs;
   lastPickMs: number;
   totalPoints: number;
   drawnPoints: number;
@@ -97,6 +116,8 @@ export interface PickHit {
   pointClass: number;
   pointIntensity: number;
   materialId: number;
+  /** Effective quantization cell size in millimeters (~0.01 mm at 12 B/pt, ~1-5 mm in tiled 8 B/pt) */
+  precisionMm: number;
   pickMs: number;
 }
 
