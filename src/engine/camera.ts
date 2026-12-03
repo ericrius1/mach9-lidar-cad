@@ -163,13 +163,32 @@ export class CadCamera {
   /** Cursor-directed logarithmic zoom */
   zoom(wheelDelta: number, cursorPoint?: Vec3 | null): void {
     const factor = Math.exp(wheelDelta * 0.0012);
-    const nextDist = clamp(this.distance * factor, 1.2, 220);
+    const nextDist = clamp(this.distance * factor, 0.35, 420);
     if (cursorPoint) {
       const ratio = 1 - nextDist / this.distance;
       // Gently pull target toward hovered 3D survey point
       this.target = add3(this.target, scale3(sub3(cursorPoint, this.target), ratio * 0.42));
     }
     this.distance = nextDist;
+  }
+
+  /**
+   * THREE.OrbitControls-identical multiplicative dolly (`scale < 1` dollies in, `scale > 1` dollies out).
+   * When `pushThroughDist > 0` (e.g. exploring inside a 5.0B Photo World), continuing to pinch-in past
+   * `pushThroughDist` smoothly advances the orbit target forward along the view ray so you can dolly
+   * arbitrarily deep into the scene instead of hitting a wall.
+   */
+  dolly(scale: number, minDist = 0.35, maxDist = 420, pushThroughDist = 0): void {
+    const safeScale = clamp(scale, 0.5, 2.0);
+    const proposed = this.distance * safeScale;
+    if (pushThroughDist > 0 && safeScale < 1.0 && proposed < pushThroughDist) {
+      const advance = Math.max(0.05, this.distance - proposed) * 1.45;
+      const { forward } = this.getBasis();
+      this.target = add3(this.target, scale3(forward, advance));
+      this.distance = Math.max(minDist, pushThroughDist);
+      return;
+    }
+    this.distance = clamp(proposed, minDist, maxDist);
   }
 
   setStandardView(view: StandardView, bounds?: AABB): void {

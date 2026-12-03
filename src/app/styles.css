@@ -1765,6 +1765,9 @@ a:hover { text-decoration: underline; }
   height: 100%;
   cursor: grab;
   touch-action: none;
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
 }
 .wb-gpu-canvas:active { cursor: grabbing; }
 

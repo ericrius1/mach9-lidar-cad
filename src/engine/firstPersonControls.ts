@@ -87,7 +87,7 @@ export class FirstPersonController {
   private lastDragX = 0;
   private lastDragY = 0;
 
-  // Mobile virtual left-thumb stick + right-side look touch state
+  // Mobile virtual left-thumb stick + right-side look + 2-finger pinch dolly/pan state
   private stickTouchId = -1;
   private stickOriginX = 0;
   private stickOriginY = 0;
@@ -96,6 +96,10 @@ export class FirstPersonController {
   private lookTouchId = -1;
   private lookTouchX = 0;
   private lookTouchY = 0;
+  private fpPinchActive = false;
+  private fpPinchDist = 0;
+  private fpPinchMidX = 0;
+  private fpPinchMidY = 0;
   private stickEl: HTMLDivElement | null = null;
   private stickKnobEl: HTMLDivElement | null = null;
 
@@ -418,6 +422,7 @@ export class FirstPersonController {
     this.canvas.addEventListener('touchmove', this.onTouchMove, { passive: false });
     this.canvas.addEventListener('touchend', this.onTouchEnd);
     this.canvas.addEventListener('touchcancel', this.onTouchEnd);
+    this.canvas.addEventListener('wheel', this.onWheel, { passive: false });
   }
 
   dispose(): void {
@@ -433,6 +438,7 @@ export class FirstPersonController {
     this.canvas.removeEventListener('touchmove', this.onTouchMove);
     this.canvas.removeEventListener('touchend', this.onTouchEnd);
     this.canvas.removeEventListener('touchcancel', this.onTouchEnd);
+    this.canvas.removeEventListener('wheel', this.onWheel);
     this.stickEl?.remove();
   }
 
@@ -543,14 +549,44 @@ export class FirstPersonController {
     }
   };
 
+  private onWheel = (e: WheelEvent): void => {
+    if (this.mode === 'orbit') return;
+    e.preventDefault();
+    // Mouse wheel / trackpad pinch smoothly dollies forward/back along look ray!
+    const fwd = this.getForwardVec();
+    const scale = e.ctrlKey ? 0.045 : 0.015;
+    const step = clamp(-e.deltaY * scale, -8.0, 8.0);
+    this.eyePos[0] = clamp(this.eyePos[0] + fwd[0] * step, -210, 210);
+    this.eyePos[1] = clamp(this.eyePos[1] + fwd[1] * step, -210, 210);
+    this.eyePos[2] = clamp(this.eyePos[2] + fwd[2] * step, -30, 180);
+    this.syncToCamera();
+  };
+
   private onTouchStart = (e: TouchEvent): void => {
     if (this.mode === 'orbit') return;
     e.preventDefault();
+    if (e.touches.length >= 2) {
+      // 2-finger gesture always takes priority: THREE.OrbitControls-style pinch dolly + 2-finger pan!
+      this.stickTouchId = -1;
+      this.stickX = 0;
+      this.stickY = 0;
+      this.lookTouchId = -1;
+      this.hideTouchStick();
+      const t0 = e.touches[0];
+      const t1 = e.touches[1];
+      this.fpPinchActive = true;
+      this.fpPinchDist = Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY);
+      this.fpPinchMidX = (t0.clientX + t1.clientX) * 0.5;
+      this.fpPinchMidY = (t0.clientY + t1.clientY) * 0.5;
+      return;
+    }
+
+    this.fpPinchActive = false;
     const rect = this.canvas.getBoundingClientRect();
     for (let i = 0; i < e.changedTouches.length; i++) {
       const t = e.changedTouches[i];
       const relX = t.clientX - rect.left;
-      if (relX < rect.width * 0.45 && this.stickTouchId === -1) {
+      if (relX < rect.width * 0.35 && this.stickTouchId === -1) {
         this.stickTouchId = t.identifier;
         this.stickOriginX = t.clientX;
         this.stickOriginY = t.clientY;
@@ -568,6 +604,48 @@ export class FirstPersonController {
   private onTouchMove = (e: TouchEvent): void => {
     if (this.mode === 'orbit') return;
     e.preventDefault();
+    if (e.touches.length >= 2) {
+      const t0 = e.touches[0];
+      const t1 = e.touches[1];
+      const dist = Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY);
+      const midX = (t0.clientX + t1.clientX) * 0.5;
+      const midY = (t0.clientY + t1.clientY) * 0.5;
+      if (!this.fpPinchActive) {
+        this.fpPinchActive = true;
+        this.fpPinchDist = dist;
+        this.fpPinchMidX = midX;
+        this.fpPinchMidY = midY;
+        return;
+      }
+      const fwd = this.getForwardVec();
+      // Pinch apart -> dolly forward into the world; pinch together -> dolly backward!
+      if (this.fpPinchDist > 4 && dist > 4) {
+        const dollyM = clamp(Math.log(dist / this.fpPinchDist) * 18.0, -6.0, 6.0);
+        this.eyePos[0] += fwd[0] * dollyM;
+        this.eyePos[1] += fwd[1] * dollyM;
+        this.eyePos[2] += fwd[2] * dollyM;
+      }
+      // 2-finger screen-space pan (matches OrbitControls TOUCH.DOLLY_PAN!)
+      const panDx = midX - this.fpPinchMidX;
+      const panDy = midY - this.fpPinchMidY;
+      if (Math.abs(panDx) + Math.abs(panDy) > 0.2) {
+        const { right, up } = this.camera.getBasis();
+        const rectH = Math.max(1, this.canvas.getBoundingClientRect().height);
+        const unitsPerPx = (2 * Math.tan(this.baseFovRad * 0.5) * 12.0) / rectH;
+        this.eyePos[0] += (-panDx * right[0] + panDy * up[0]) * unitsPerPx;
+        this.eyePos[1] += (-panDx * right[1] + panDy * up[1]) * unitsPerPx;
+        this.eyePos[2] += (-panDx * right[2] + panDy * up[2]) * unitsPerPx;
+      }
+      this.eyePos[0] = clamp(this.eyePos[0], -210, 210);
+      this.eyePos[1] = clamp(this.eyePos[1], -210, 210);
+      this.eyePos[2] = clamp(this.eyePos[2], -30, 180);
+      this.fpPinchDist = dist;
+      this.fpPinchMidX = midX;
+      this.fpPinchMidY = midY;
+      this.syncToCamera();
+      return;
+    }
+
     const ring = 52;
     for (let i = 0; i < e.changedTouches.length; i++) {
       const t = e.changedTouches[i];
@@ -593,6 +671,26 @@ export class FirstPersonController {
   };
 
   private onTouchEnd = (e: TouchEvent): void => {
+    if (this.fpPinchActive) {
+      if (e.touches.length >= 2) {
+        const t0 = e.touches[0];
+        const t1 = e.touches[1];
+        this.fpPinchDist = Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY);
+        this.fpPinchMidX = (t0.clientX + t1.clientX) * 0.5;
+        this.fpPinchMidY = (t0.clientY + t1.clientY) * 0.5;
+      } else {
+        this.fpPinchActive = false;
+        if (e.touches.length === 1) {
+          // Smooth handoff to remaining finger with zero snap
+          const rem = e.touches[0];
+          this.lookTouchId = rem.identifier;
+          this.lookTouchX = rem.clientX;
+          this.lookTouchY = rem.clientY;
+        }
+      }
+      return;
+    }
+
     for (let i = 0; i < e.changedTouches.length; i++) {
       const t = e.changedTouches[i];
       if (t.identifier === this.stickTouchId) {

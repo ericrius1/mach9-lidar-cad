@@ -172,8 +172,14 @@ export class LidarCadWorkbench {
 
   // Multi-touch + Desktop OrbitControls state (THREE.OrbitControls parity:
   // Desktop: LMB orbit, RMB/MMB/Shift+LMB pan, wheel/pinch dolly;
-  // Touch: 1-finger orbit, 2-finger pinch dolly + 2-finger drag pan!)
+  // Touch: atomic TouchEvent 1-finger ROTATE + 2-finger DOLLY_PAN!)
   private activePointers = new Map<number, { x: number; y: number; pointerType: string }>();
+  private activeTouchCount = 0;
+  private touchStartX = 0;
+  private touchStartY = 0;
+  private prevTouchX = 0;
+  private prevTouchY = 0;
+  private touchMoved = false;
   private dragButton = 0;
   private dragStartX = 0;
   private dragStartY = 0;
@@ -326,11 +332,16 @@ export class LidarCadWorkbench {
 
       if (this.fp.isActive()) {
         this.fp.step(dt);
-      } else if (this.activePointers.size === 0 && (Math.abs(this.velYaw) > 1e-4 || Math.abs(this.velPitch) > 1e-4)) {
-        // Smooth OrbitControls-style inertial damping after pointer/touch release
+      } else if (
+        this.activePointers.size === 0 &&
+        this.activeTouchCount === 0 &&
+        (Math.abs(this.velYaw) > 1e-4 || Math.abs(this.velPitch) > 1e-4)
+      ) {
+        // Frame-rate-independent THREE.OrbitControls-style damping (60Hz & 120Hz ProMotion)
+        const decay = Math.pow(0.86, Math.min(Math.max(dt, 0.001), 0.05) * 60);
         this.camera.orbitAround(this.velYaw, this.velPitch, null);
-        this.velYaw *= 0.86;
-        this.velPitch *= 0.86;
+        this.velYaw *= decay;
+        this.velPitch *= decay;
       }
       if (this.renderer) {
         this.telemetry = this.renderer.render(
@@ -414,7 +425,35 @@ export class LidarCadWorkbench {
     this.config.edlEnabled = true;
     this.config.edlStrength = 0.42;
     this.fp.setGround(payload.ground);
-    // Drop the player right INSIDE the original photograph at exact capture pose in Walk mode!
+    this.fp.baseFovRad = payload.fovRad;
+    this.velYaw = 0;
+    this.velPitch = 0;
+
+    // On phones/touch devices, spawn in THREE.OrbitControls-identical Orbit mode at the exact capture pose
+    // so 1-finger orbit + 2-finger pinch dolly & pan feel identical to the Palace of Fine Arts scene!
+    const isTouchPrimary =
+      typeof window !== 'undefined' &&
+      ((window.matchMedia?.('(pointer: coarse)').matches && !window.matchMedia?.('(pointer: fine)').matches) ||
+        (navigator.maxTouchPoints > 0 && window.innerWidth <= 1024));
+
+    if (isTouchPrimary) {
+      this.fp.setMode('orbit');
+      const eye = payload.spawnPos;
+      const focusDist = 16.0;
+      this.camera.projection = 'perspective';
+      this.camera.fovRad = payload.fovRad;
+      this.camera.target = [eye[0], eye[1] + focusDist, eye[2]];
+      this.camera.yaw = -Math.PI * 0.5;
+      this.camera.pitch = 0;
+      this.camera.distance = focusDist;
+      this.loadingProgress = 1;
+      this.loadingLabel = '';
+      this.statusMessage = `${payload.title} · 5.00B canonical pts (${payload.modelLabel}) in ${res.genMs.toFixed(0)} ms — 1-finger Orbit · 2-finger Pinch Dolly & Pan!`;
+      this.notify(true);
+      return;
+    }
+
+    // Desktop: drop the player right INSIDE the original photograph at exact capture pose in Walk mode!
     this.fp.spawnAt(payload.spawnPos, payload.spawnYaw, payload.spawnPitch, payload.fovRad, 'walk');
     this.loadingProgress = 1;
     this.loadingLabel = '';
@@ -850,21 +889,136 @@ export class LidarCadWorkbench {
 
   private attachPointerHandlers(): void {
     this.canvas.addEventListener('contextmenu', (e) => e.preventDefault());
-    // Prevent iOS Safari native pinch-zoom / scroll hijack inside the 3D canvas
-    this.canvas.addEventListener('touchstart', (e) => e.preventDefault(), { passive: false });
-    this.canvas.addEventListener('touchmove', (e) => e.preventDefault(), { passive: false });
+    // Prevent iOS Safari native pinch-zoom / gesture hijack inside the 3D canvas
+    const preventGesture = (e: Event) => e.preventDefault();
+    this.canvas.addEventListener('gesturestart', preventGesture, { passive: false });
+    this.canvas.addEventListener('gesturechange', preventGesture, { passive: false });
+    this.canvas.addEventListener('gestureend', preventGesture, { passive: false });
 
-    const syncPinchState = () => {
-      if (this.activePointers.size >= 2) {
-        const pts = Array.from(this.activePointers.values());
-        this.prevPinchDist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
-        this.prevPinchMidX = (pts[0].x + pts[1].x) * 0.5;
-        this.prevPinchMidY = (pts[0].y + pts[1].y) * 0.5;
+    // ---- Atomic TouchEvent Handler for Orbit Mode (100% iOS Safari + THREE.OrbitControls TOUCH.ROTATE & DOLLY_PAN parity!) ----
+    const syncTouchPinch = (touches: TouchList) => {
+      if (touches.length >= 2) {
+        const t0 = touches[0];
+        const t1 = touches[1];
+        this.prevPinchDist = Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY);
+        this.prevPinchMidX = (t0.clientX + t1.clientX) * 0.5;
+        this.prevPinchMidY = (t0.clientY + t1.clientY) * 0.5;
       }
     };
 
+    this.canvas.addEventListener(
+      'touchstart',
+      (e) => {
+        if (this.fp.isActive()) return;
+        e.preventDefault();
+        this.activeTouchCount = e.touches.length;
+        this.velYaw = 0;
+        this.velPitch = 0;
+
+        if (e.touches.length === 1) {
+          const t = e.touches[0];
+          this.touchStartX = t.clientX;
+          this.touchStartY = t.clientY;
+          this.prevTouchX = t.clientX;
+          this.prevTouchY = t.clientY;
+          this.touchMoved = false;
+        } else if (e.touches.length >= 2) {
+          this.touchMoved = true;
+          syncTouchPinch(e.touches);
+        }
+      },
+      { passive: false },
+    );
+
+    this.canvas.addEventListener(
+      'touchmove',
+      (e) => {
+        if (this.fp.isActive()) return;
+        e.preventDefault();
+        this.activeTouchCount = e.touches.length;
+        const rect = this.canvas.getBoundingClientRect();
+
+        if (e.touches.length >= 2) {
+          // Exact THREE.OrbitControls TOUCH.DOLLY_PAN: simultaneous 2-finger pinch dolly + 2-finger screen-space pan!
+          const t0 = e.touches[0];
+          const t1 = e.touches[1];
+          const dist = Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY);
+          const midX = (t0.clientX + t1.clientX) * 0.5;
+          const midY = (t0.clientY + t1.clientY) * 0.5;
+
+          if (this.prevPinchDist > 4 && dist > 4) {
+            // Fingers spread apart (dist > prev) => scale < 1 => dolly IN closer (identical to THREE.OrbitControls)
+            const scale = this.prevPinchDist / dist;
+            const pushThrough = this.activeImageWorldId ? 2.5 : 0;
+            this.camera.dolly(scale, 0.35, 420, pushThrough);
+          }
+          const panDx = midX - this.prevPinchMidX;
+          const panDy = midY - this.prevPinchMidY;
+          if (Math.abs(panDx) + Math.abs(panDy) > 0.2) {
+            this.camera.pan(panDx, panDy, rect.height, null);
+          }
+          this.prevPinchDist = dist;
+          this.prevPinchMidX = midX;
+          this.prevPinchMidY = midY;
+          this.touchMoved = true;
+          this.velYaw = 0;
+          this.velPitch = 0;
+          return;
+        }
+
+        if (e.touches.length === 1) {
+          const t = e.touches[0];
+          const dx = t.clientX - this.prevTouchX;
+          const dy = t.clientY - this.prevTouchY;
+          this.prevTouchX = t.clientX;
+          this.prevTouchY = t.clientY;
+          if (Math.hypot(t.clientX - this.touchStartX, t.clientY - this.touchStartY) > 6) {
+            this.touchMoved = true;
+          }
+          this.camera.orbitAround(dx, dy, null);
+          this.velYaw = dx * 0.68;
+          this.velPitch = dy * 0.68;
+        }
+      },
+      { passive: false },
+    );
+
+    const onTouchEnd = (e: TouchEvent) => {
+      if (this.fp.isActive()) {
+        this.activeTouchCount = 0;
+        return;
+      }
+      const wasTap =
+        e.touches.length === 0 &&
+        this.activeTouchCount === 1 &&
+        !this.touchMoved &&
+        e.changedTouches.length === 1;
+      const tapTouch = wasTap ? e.changedTouches[0] : null;
+
+      this.activeTouchCount = e.touches.length;
+      if (e.touches.length >= 2) {
+        syncTouchPinch(e.touches);
+      } else if (e.touches.length === 1) {
+        // Clean 2 -> 1 finger handoff: re-anchor remaining finger so the view NEVER jumps!
+        const rem = e.touches[0];
+        this.prevTouchX = rem.clientX;
+        this.prevTouchY = rem.clientY;
+        this.touchMoved = true;
+        this.velYaw = 0;
+        this.velPitch = 0;
+      }
+
+      if (tapTouch) {
+        const rect = this.canvas.getBoundingClientRect();
+        void this.handleCanvasClick(tapTouch.clientX - rect.left, tapTouch.clientY - rect.top);
+      }
+    };
+    this.canvas.addEventListener('touchend', onTouchEnd);
+    this.canvas.addEventListener('touchcancel', onTouchEnd);
+
+    // ---- Desktop Mouse & Stylus PointerEvents (skip touch here so TouchEvents handle iOS/Android cleanly) ----
     this.canvas.addEventListener('pointerdown', (e) => {
-      if (this.fp.isActive()) return;
+      if (this.fp.isActive() || e.pointerType === 'touch') return;
       try { this.canvas.setPointerCapture(e.pointerId); } catch {}
       this.activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY, pointerType: e.pointerType });
       this.velYaw = 0;
@@ -876,16 +1030,11 @@ export class LidarCadWorkbench {
         this.dragStartY = e.clientY;
         this.dragMoved = false;
         this.dragPivot = this.hoverSnap?.position ?? null;
-      } else {
-        // Multi-touch gesture (2 fingers: pinch dolly + 2-finger pan)
-        this.dragMoved = true;
-        this.dragPivot = null;
-        syncPinchState();
       }
     });
 
     this.canvas.addEventListener('pointermove', (e) => {
-      if (this.fp.isActive()) return;
+      if (this.fp.isActive() || e.pointerType === 'touch') return;
       const rect = this.canvas.getBoundingClientRect();
       const ox = e.clientX - rect.left;
       const oy = e.clientY - rect.top;
@@ -897,30 +1046,7 @@ export class LidarCadWorkbench {
         prev.x = e.clientX;
         prev.y = e.clientY;
 
-        if (this.activePointers.size >= 2) {
-          // THREE.OrbitControls TOUCH.DOLLY_PAN: simultaneous 2-finger pinch dolly + 2-finger pan!
-          const pts = Array.from(this.activePointers.values());
-          const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
-          const midX = (pts[0].x + pts[1].x) * 0.5;
-          const midY = (pts[0].y + pts[1].y) * 0.5;
-
-          if (this.prevPinchDist > 4 && dist > 4) {
-            const ratio = this.prevPinchDist / dist;
-            this.camera.distance = Math.max(1.2, Math.min(280, this.camera.distance * ratio));
-          }
-          const panDx = midX - this.prevPinchMidX;
-          const panDy = midY - this.prevPinchMidY;
-          if (Math.abs(panDx) + Math.abs(panDy) > 0.2) {
-            this.camera.pan(panDx, panDy, rect.height, null);
-          }
-          this.prevPinchDist = dist;
-          this.prevPinchMidX = midX;
-          this.prevPinchMidY = midY;
-          this.dragMoved = true;
-          return;
-        }
-
-        // Single-pointer drag: LMB / 1-finger = Orbit, RMB / MMB / Shift+LMB = Pan
+        // Single-pointer drag: LMB = Orbit, RMB / MMB / Shift+LMB = Pan
         if (Math.hypot(e.clientX - this.dragStartX, e.clientY - this.dragStartY) > 4) {
           this.dragMoved = true;
         }
@@ -945,25 +1071,17 @@ export class LidarCadWorkbench {
     });
 
     const onPointerEnd = (e: PointerEvent) => {
+      if (e.pointerType === 'touch') return;
       const wasSingleClick =
         this.activePointers.size === 1 &&
         !this.dragMoved &&
-        (this.dragButton === 0 || e.pointerType === 'touch');
+        this.dragButton === 0;
 
       this.activePointers.delete(e.pointerId);
       if (this.canvas.hasPointerCapture(e.pointerId)) {
         this.canvas.releasePointerCapture(e.pointerId);
       }
-
-      if (this.activePointers.size >= 2) {
-        syncPinchState();
-      } else if (this.activePointers.size === 1) {
-        // Smooth handoff when lifting one finger of a 2-finger gesture
-        this.dragMoved = true;
-        this.dragPivot = null;
-        this.velYaw = 0;
-        this.velPitch = 0;
-      } else {
+      if (this.activePointers.size === 0) {
         this.dragPivot = null;
       }
 
@@ -983,7 +1101,12 @@ export class LidarCadWorkbench {
         e.preventDefault();
         // Smooth dolly for both mouse wheel & trackpad pinch (ctrlKey)
         const scale = e.ctrlKey ? 2.6 : 1.0;
-        this.camera.zoom(e.deltaY * scale, this.hoverSnap?.position ?? null);
+        if (this.activeImageWorldId) {
+          const factor = Math.exp(e.deltaY * scale * 0.0012);
+          this.camera.dolly(factor, 0.35, 420, 2.5);
+        } else {
+          this.camera.zoom(e.deltaY * scale, this.hoverSnap?.position ?? null);
+        }
       },
       { passive: false },
     );
